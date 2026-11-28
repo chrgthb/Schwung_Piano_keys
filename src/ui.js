@@ -43,8 +43,16 @@
  *                       selected output(s)) and Black layout (a jog click toggles C# on the second pad
  *                       (2, default) or on the first pad (1, one more black key fits)). Jog turn picks,
  *                       jog click runs, Back or Menu closes; touching a knob or pressing
- *                       Capture / Undo / Mute / Delete closes it
- *   Back                exit the module
+ *                       Capture / Undo / Mute / Delete closes it. The last row, Move mode, starts the
+ *                       Move mode (below), like holding Menu for 0.8 s
+ *   Move mode           everything except the pads, Menu and Up / Down goes to Move (co-run: screen,
+ *                       knobs, track buttons, Back, steps, Shift, transport, ...), so Move can be used
+ *                       with the module's pads. Holding Menu leaves it; a Menu tap exits the module as
+ *                       Back does and presses Menu on Move's behalf (Session mode). Shift + Step 1 / 9 /
+ *                       13 and Sample do the same with their own button. The module's screen shows
+ *                       "Move mode on / Hold Menu: back / Tap Menu: Session" for 2 s first. Needs
+ *                       Out = Move or Move+USB and a Schwung with shadow_corun_set_led_cede_mask
+ *   Back                exit the module (in the Move mode Back belongs to Move)
  *   Play / Record       passed through to Move (module.json button_passthrough 85, 86); their LEDs
  *                       follow the transport state tracked by the module
  *   Capture / Undo /    sent to Move only (not to USB), whatever the Ch setting, to the track selected
@@ -194,6 +202,7 @@ const HELP_LINES = [
     'Tracks 1-4: track',
     'Steps 1-16: multi Ch',
     'Menu: tools',
+    'Hold Menu: Move mode',
     'Knobs 1-8: send CC',
     'Touch knob: edit it',
     'Mute/X: to Move',
@@ -256,6 +265,22 @@ const EXIT_SETTLE_MS = 300;      /* wait after the last track press so Move's re
 const EXIT_TRACK_STEP_MS = 100;  /* spacing of the track button presses sent on exit */
 const SESSION_SETTLE_MS = 250;   /* wait after switching Move to Session mode before the track presses */
 let exitSteps = [];              /* pending injected USB-MIDI packets {at, pkt} */
+
+/* Move mode: everything except the pads, Menu, Up / Down and what is needed to watch Shift, the
+   steps and Sample goes to Move (co-run). Menu is held to enter it and held to leave it; a tap in
+   the Move mode exits the module and presses Menu on Move's behalf (Session mode) */
+const MOVE_MODE_HOLD_MS = 800;
+const MOVE_MODE_NOTICE_MS = 2000;   /* how long the module's screen tells how to come back before Move gets it */
+const MENU_DONE = -1;            /* menuDownAt value: the press was already acted on */
+const MOVE_SAMPLE_CC = 118;      /* Record / Sample button */
+/* Shift + one of these steps, or Sample, would take Move away from its Note mode: the module
+   exits (as Back does) and presses the button on Move's behalf instead */
+const MOVE_EXIT_STEPS = [1, 9, 13];
+let moveMode = false;
+let moveModeStartAt = 0;         /* moveMode is on but the co-run starts only then (the notice is shown); 0 = running */
+let menuDownAt = 0;              /* time Menu was pressed; 0 = not held, MENU_DONE = acted on */
+let moveShiftOn = false;         /* Shift is held on Move's side (mirrored in Move mode) */
+const moveStepsDown = new Set(); /* steps forwarded to Move and not yet released */
 let saveAt = 0;
 let lastSavedText = '';          /* what the settings file holds; an identical save is skipped */
 let refreshCursor = 0;
@@ -502,7 +527,7 @@ function requestTrackSync() {
 /* Move only repaints its pads and track LEDs when something changes, and the module's
    own LEDs replaced them. Switching to Session mode and pressing every track button (the
    selected one last) makes Move redraw them in Note mode without changing the selected track */
-function beginExit() {
+function beginExit(replay) {
     let at = Date.now();
     if (typeof move_midi_inject_to_move === 'function') {
         const track = selectedMoveTrack();
@@ -519,8 +544,26 @@ function beginExit() {
                            { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
             at += EXIT_TRACK_STEP_MS;
         }
+        if (replay) at = queueReplay(replay, at + EXIT_SETTLE_MS);
     }
     exitAt = at + EXIT_SETTLE_MS;
+}
+
+/* The button that made the module exit (Shift + step, or a CC) pressed on Move's behalf, now
+   that Move is back in Note mode; returns the time after it */
+function queueReplay(replay, at) {
+    const press = TRACK_PRESS_MS;
+    if (replay.step !== undefined) {
+        const note = FIRST_STEP + replay.step;
+        exitSteps.push({ at, pkt: [0x0B, MidiCC, MoveShift, MidiCCOn] },
+                       { at: at + press, pkt: [0x09, MidiNoteOn, note, 127] },
+                       { at: at + 2 * press, pkt: [0x08, MidiNoteOff, note, 0] },
+                       { at: at + 3 * press, pkt: [0x0B, MidiCC, MoveShift, MidiCCOff] });
+        return at + 3 * press;
+    }
+    exitSteps.push({ at, pkt: [0x0B, MidiCC, replay.cc, MidiCCOn] },
+                   { at: at + press, pkt: [0x0B, MidiCC, replay.cc, MidiCCOff] });
+    return at + press;
 }
 
 function injectTrackButton(cc, value) {
@@ -847,13 +890,15 @@ const TOOL_RENAME = 0;
 const TOOL_RESET = 1;
 const TOOL_PANIC = 2;
 const TOOL_LAYOUT = 3;
-const TOOL_COUNT = 4;
+const TOOL_MOVE = 4;
+const TOOL_COUNT = 5;
 
 function toolLabel(tool) {
-    return ['Rename', 'Reset', 'All notes off', `Black layout: ${blackLayout + 1}`][tool];
+    return ['Rename', 'Reset', 'All notes off', `Black layout: ${blackLayout + 1}`, 'Move mode'][tool];
 }
 
 function toolSpoken(tool) {
+    if (tool === TOOL_MOVE) return 'Move mode, click to start';
     return tool === TOOL_LAYOUT ? `Black layout, C sharp on pad ${blackLayout + 1}` : toolLabel(tool);
 }
 
@@ -881,7 +926,10 @@ function dismissTools() {
 }
 
 function activateTool() {
-    if (toolsSel === TOOL_LAYOUT) {
+    if (toolsSel === TOOL_MOVE) {
+        closeTools();
+        enterMoveMode();
+    } else if (toolsSel === TOOL_LAYOUT) {
         setBlackLayout((blackLayout + 1) % LAYOUT_COUNT);
     } else if (toolsSel === TOOL_PANIC) {
         closeTools();
@@ -1217,7 +1265,7 @@ let backIgnoreUntil = 0;
 let overlayShown = false;
 
 function overlayActive() {
-    return nativeActive || helpOpen || toolsOpen || resetPending || isTextEntryActive() ||
+    return nativeActive || moveMode || helpOpen || toolsOpen || resetPending || isTextEntryActive() ||
         Date.now() < noticeUntil || knobScreenActive();
 }
 
@@ -1445,9 +1493,10 @@ function shiftOctave(octaves) {
     announceItem(IT_FROM);
 }
 
-/* Menu (the Note/Session button) opens the Tools screen and closes it again; during the reset
-   question it cancels, like Back */
-function handleMenuButton() {
+/* Menu (the Note/Session button): a tap opens the Tools screen and closes it again (during the
+   reset question it cancels, like Back); a hold of MOVE_MODE_HOLD_MS starts the Move mode, and in
+   the Move mode leaves it */
+function handleMenuTap() {
     if (cancelResetPreset()) return;
     if (toolsOpen) {
         closeTools();
@@ -1457,6 +1506,193 @@ function handleMenuButton() {
     if (helpOpen) return;
     endNative();
     openTools();
+}
+
+function handleMenuEdge(value) {
+    if (value > 0) {
+        menuDownAt = Date.now();
+        return;
+    }
+    const downAt = menuDownAt;
+    menuDownAt = 0;
+    if (downAt > 0) handleMenuTap();
+}
+
+function pollMenuHold() {
+    if (menuDownAt > 0 && Date.now() - menuDownAt >= MOVE_MODE_HOLD_MS) {
+        menuDownAt = MENU_DONE;
+        if (moveMode) leaveMoveMode();
+        else enterMoveMode();
+    }
+}
+
+/* Move mode: Move gets the screen, the knobs, the track buttons, Back and every other button; the
+   module keeps the pads, Menu, Up / Down, and watches Shift, the steps and Sample, which it passes
+   on itself (except the buttons that would leave Move's Note mode, see MOVE_EXIT_STEPS).
+   The LEDs of everything but the pads are Move's too */
+const MOVE_MODE_KEEP = ['CORUN_GRP_PADS', 'CORUN_GRP_MENU', 'CORUN_GRP_NAV_UP', 'CORUN_GRP_NAV_DOWN',
+    'CORUN_GRP_STEPS', 'CORUN_GRP_SHIFT', 'CORUN_GRP_SAMPLE'];
+
+/* The co-run masks, or null when this Schwung (or the Out setting) cannot do Move mode */
+function moveModeMasks() {
+    if (!canHandOver() || typeof shadow_corun_set_led_cede_mask !== 'function' ||
+        typeof CORUN_F_OWN_BACK !== 'number' || typeof CORUN_GRP_ALL !== 'number' ||
+        typeof CORUN_GRP_PADS !== 'number') return null;
+    let keep = 0;
+    for (const name of MOVE_MODE_KEEP) {
+        if (typeof globalThis[name] !== 'number') return null;
+        keep |= globalThis[name];
+    }
+    return { cede: CORUN_GRP_ALL & ~keep, ledCede: CORUN_GRP_ALL & ~CORUN_GRP_PADS };
+}
+
+function setMoveShift(on) {
+    if (on === moveShiftOn) return;
+    moveShiftOn = on;
+    move_midi_inject_to_move([0x0B, MidiCC, MoveShift, on ? MidiCCOn : MidiCCOff]);
+}
+
+function releaseMoveForwarded() {
+    if (typeof move_midi_inject_to_move === 'function') {
+        for (const i of moveStepsDown) move_midi_inject_to_move([0x08, MidiNoteOff, FIRST_STEP + i, 0]);
+        setMoveShift(false);
+    }
+    moveStepsDown.clear();
+    moveShiftOn = false;
+}
+
+function enterMoveMode() {
+    if (moveMode) return;
+    const masks = moveModeMasks();
+    if (!masks) {
+        const needsMove = output === OUT_USB;
+        showNotice(needsMove ? ['Move mode needs', 'Out: Move'] : ['Move mode needs', 'newer Schwung']);
+        announce(needsMove ? 'Move mode needs Move as the output' : 'Move mode needs a newer Schwung');
+        return;
+    }
+    endNative();
+    dismissTools();
+    helpOpen = false;
+    editing = false;
+    closeKnobScreen();
+    releaseAll();
+    stepDownAt.fill(0);
+    if (trackReleaseCC >= 0) {
+        injectTrackButton(trackReleaseCC, 0);
+        trackReleaseCC = -1;
+    }
+    trackSyncPending = false;
+    forcedTrack = 0;
+    moveMode = true;
+    moveModeStartAt = Date.now() + MOVE_MODE_NOTICE_MS;
+    if (shiftHeld) setMoveShift(true);
+    showNotice(['Move mode on', 'Hold Menu: back', 'Tap Menu: Session'], MOVE_MODE_NOTICE_MS);
+    announce('Move mode on. Hold Menu to come back, tap Menu for Session mode');
+}
+
+/* The screen is Move's from here on, so the notice above has had its time first */
+function startMoveCoRun() {
+    const masks = moveModeMasks();
+    moveModeStartAt = 0;
+    if (!masks) {
+        leaveMoveMode();
+        return;
+    }
+    shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, masks.cede, CORUN_F_OWN_BACK);
+    shadow_corun_set_led_cede_mask(masks.ledCede);
+}
+
+/* Back to the module's own screen and LEDs; Move may have lit the rings under the knobs and
+   changed the transport meanwhile */
+function leaveMoveMode(quiet) {
+    if (!moveMode) return;
+    const coRun = moveModeStartAt === 0;
+    moveMode = false;
+    moveModeStartAt = 0;
+    releaseMoveForwarded();
+    releaseAll();
+    if (coRun && (typeof shadow_corun_state !== 'function' || shadow_corun_state())) shadow_corun_end();
+    closeKnobScreen();
+    lastDraw = 0;
+    clearKnobLeds();
+    knobLedClearsLeft = KNOB_LED_CLEARS;
+    knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+    invalidateLedCache();
+    lit.fill(-1);
+    stepLit.fill(-1);
+    lastTransportLed = 0;
+    recording = null;
+    if (!quiet) announce('Move mode off');
+}
+
+/* Starts the co-run once the notice has been shown; leaves when Schwung ended the co-run itself */
+function pollMoveMode() {
+    if (!moveMode) return;
+    if (moveModeStartAt) {
+        if (Date.now() >= moveModeStartAt) startMoveCoRun();
+    } else if (typeof shadow_corun_state === 'function' && !shadow_corun_state()) {
+        leaveMoveMode();
+    }
+}
+
+function handleMoveStep(index, on, velocity) {
+    const note = FIRST_STEP + index;
+    if (on) {
+        if (shiftHeld && MOVE_EXIT_STEPS.includes(index + 1)) {
+            exitModule({ step: index });
+            return;
+        }
+        moveStepsDown.add(index);
+        move_midi_inject_to_move([0x09, MidiNoteOn, note, velocity]);
+    } else if (moveStepsDown.delete(index)) {
+        move_midi_inject_to_move([0x08, MidiNoteOff, note, 0]);
+    }
+}
+
+/* Input in Move mode: true when consumed. Pads, pad pressure, Up and Down go the normal way */
+function handleMoveModeInput(data, type) {
+    if (type === MidiNoteOn || type === MidiNoteOff) {
+        const note = data[1];
+        if (note >= FIRST_PAD && note < FIRST_PAD + 32) return false;
+        if (note >= FIRST_STEP && note < FIRST_STEP + 16) {
+            handleMoveStep(note - FIRST_STEP, type === MidiNoteOn && data[2] > 0, data[2]);
+        }
+        return true;
+    }
+    if (type !== MidiCC) return false;
+    const cc = data[1];
+    if (cc === MoveShift) {
+        shiftHeld = data[2] > 0;
+        setMoveShift(shiftHeld);
+    } else if (cc === MoveMenu) {
+        /* A hold leaves the mode (pollMenuHold); a tap, on release, ends the module and presses
+           Menu on Move's behalf, so the user can go on to Session mode */
+        if (data[2] > 0) {
+            menuDownAt = Date.now();
+        } else {
+            const downAt = menuDownAt;
+            menuDownAt = 0;
+            if (downAt > 0) exitModule({ cc: MoveMenu });
+        }
+    } else if (cc === MOVE_SAMPLE_CC) {
+        if (data[2] > 0) exitModule({ cc });
+    } else {
+        return cc !== MoveUp && cc !== MoveDown;
+    }
+    return true;
+}
+
+/* Back, and the buttons that must not reach Move's own screens while its pads are the module's:
+   the module ends, and replay (see queueReplay) is pressed on Move's behalf after the exit steps.
+   On exit Schwung normally replays the LED state from before the module started, which brings
+   back a stale Play / Record LED. A native repaint request skips that replay, so the hardware
+   keeps the state shutdown() wrote. The exit is delayed so the LED writes reach the hardware
+   first (pending writes are dropped on exit) */
+function exitModule(replay) {
+    exiting = true;
+    shutdown();
+    if (typeof shadow_set_skip_led_clear === 'function') shadow_set_skip_led_clear(1);
+    beginExit(replay);
 }
 
 function handleCC(cc, value) {
@@ -1471,6 +1707,12 @@ function handleCC(cc, value) {
         if ((cc === MoveMainKnob || cc === MoveMainButton) && value > 0) endNative();
         if (cc === MoveMainKnob || cc === MoveMainButton) return;
         if (nativeKnobs && cc >= KNOB_CC_FIRST && cc < KNOB_CC_FIRST + KNOB_COUNT) return;
+    }
+
+    /* Menu: a tap on release (Tools), a hold starts the Move mode (pollMenuHold) */
+    if (cc === MoveMenu) {
+        handleMenuEdge(value);
+        return;
     }
 
     /* Jog click toggles between moving the selection and editing its value.
@@ -1580,19 +1822,7 @@ function handleCC(cc, value) {
 
     if (cc === MoveBack) {
         if (Date.now() < backIgnoreUntil) return;
-        exiting = true;
-        shutdown();
-        /* On exit Schwung normally replays the LED state from before the module started,
-           which brings back a stale Play / Record LED. A native repaint request skips that
-           replay, so the hardware keeps the state shutdown() wrote. The exit is delayed so
-           the LED writes reach the hardware first (pending writes are dropped on exit) */
-        if (typeof shadow_set_skip_led_clear === 'function') shadow_set_skip_led_clear(1);
-        beginExit();
-        return;
-    }
-
-    if (cc === MoveMenu) {
-        handleMenuButton();
+        exitModule();
         return;
     }
 
@@ -1615,6 +1845,8 @@ globalThis.onMidiMessageInternal = function (data) {
         else handleTextEntryMidi(data);
         return;
     }
+
+    if (moveMode && handleMoveModeInput(data, type)) return;
 
     /* Knob touch: handled before the filters, which drop capacitive touch */
     if ((type === MidiNoteOn || type === MidiNoteOff) &&
@@ -1696,6 +1928,9 @@ function updateLeds() {
         lit[refreshCursor] = color;
         refreshCursor = (refreshCursor + 1) % 32;
     }
+
+    /* Everything else is Move's in Move mode */
+    if (moveMode) return;
 
     const active = activeMask();
     for (let i = 0; i < 16; i++) {
@@ -1822,7 +2057,6 @@ function drawResetConfirm() {
 function drawTools() {
     print(2, 0, `Tools: ${toolsTargetText()}`, 1);
     for (let i = 0; i < TOOL_COUNT; i++) drawText(2, 11 + i * 10, toolLabel(i), toolsSel === i);
-    print(2, 54, 'Menu/Back: close', 1);
 }
 
 function drawUI() {
@@ -1926,6 +2160,11 @@ globalThis.init = function () {
     nativeTouched.fill(false);
     nativeActive = false;
     nativeKnobs = false;
+    moveMode = false;
+    moveModeStartAt = 0;
+    menuDownAt = 0;
+    moveShiftOn = false;
+    moveStepsDown.clear();
     backIgnoreUntil = 0;
     overlayShown = false;
     knobLedClearsLeft = 0;
@@ -1954,6 +2193,7 @@ let shutDown = false;
 function shutdown() {
     if (shutDown) return;
     shutDown = true;
+    leaveMoveMode(true);
     endNative();
     releaseForwarded();
     closeTextEntry();
@@ -1989,15 +2229,17 @@ globalThis.tick = function () {
     }
     if (saveAt && Date.now() >= saveAt) saveSettings();
     flushPressure();
-    syncMoveTrack();
+    if (!moveMode) syncMoveTrack();
     pollStepHold();
     pollTransport();
     tickTextEntry();
-    updateTransportLeds();
+    if (!moveMode) updateTransportLeds();
     updateLeds();
     pollNative();
+    pollMoveMode();
+    pollMenuHold();
     pollOverlay();
     pollKnobLeds();
     if (shiftHeld && knobScreenActive()) holdKnobScreen();   /* the knob screen stays while Shift is held */
-    if (!nativeActive) drawUI();
+    if (!nativeActive && (!moveMode || moveModeStartAt)) drawUI();
 };
