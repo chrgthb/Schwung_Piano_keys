@@ -37,13 +37,13 @@
  *                       the chosen preset, no program change is sent; From = lowest note, Prg = program change 0-127)
  *                       Out = output target, AT = pad pressure: Off / Poly AT / Channel AT /
  *                       CC1 / CC2 ... CC127 (pressure sent as that CC)
- *   Shift + Jog click   Tools screen for the Set (or, when the knob screen is shown, for that knob):
+ *   Menu (Note/Session) Tools screen for the Set (or, when the knob screen is shown, for that knob):
  *                       Rename (Schwung's on-screen keyboard), Reset (asks for a jog click to confirm,
- *                       Back / jog turn cancels) and All notes off (CC 123 on all channels to the
- *                       selected output(s)). Jog turn picks, jog click runs, Back closes; touching a knob
- *                       or pressing Capture / Undo / Mute / Delete closes it
- *   Menu                black key layout: C# on the second pad (2, default) or on the first pad (1,
- *                       one more black key fits)
+ *                       Back / jog turn / Menu cancels), All notes off (CC 123 on all channels to the
+ *                       selected output(s)) and Black layout (a jog click toggles C# on the second pad
+ *                       (2, default) or on the first pad (1, one more black key fits)). Jog turn picks,
+ *                       jog click runs, Back or Menu closes; touching a knob or pressing
+ *                       Capture / Undo / Mute / Delete closes it
  *   Back                exit the module
  *   Play / Record       passed through to Move (module.json button_passthrough 85, 86); their LEDs
  *                       follow the transport state tracked by the module
@@ -51,7 +51,7 @@
  *   Mute / Delete (X)   on Move, with Shift too (Shift is injected around the button, so Move's own
  *                       Shift variants work). The screen goes to Move (co-run) while the button is held
  *                       and for a moment after, so Move shows its own feedback; then the module's
- *                       screen returns. Menu and All notes off show a notice for 2.5 s instead; a
+ *                       screen returns. All notes off shows a notice for 2.5 s instead; a
  *                       lingering knob screen gets its 1.2 s again
  *   Knobs 1-8           send MIDI CC (bank L default CC 71-78, bank R CC 79-86, relative -> absolute 0..127)
  *   Knob touch (Ch = Auto and Out = Move or Move+USB): the knobs and the screen go to Move (co-run
@@ -193,12 +193,11 @@ const HELP_LINES = [
     'Left/Right: knob bank',
     'Tracks 1-4: track',
     'Steps 1-16: multi Ch',
-    'Menu: black layout',
+    'Menu: tools',
     'Knobs 1-8: send CC',
     'Touch knob: edit it',
     'Mute/X: to Move',
     'Capture/Undo: to Move',
-    'Shift+Click: tools',
     'Play/Rec: to Move',
     'Back: exit module'
 ];
@@ -227,7 +226,7 @@ let resetPending = false;        /* Reset chosen in the Tools screen: waiting fo
 let resetKnobSlot = -1;          /* with resetPending: knob slot to reset; -1 = the whole Set */
 let noticeLines = [];            /* message shown in place of the knob info */
 let noticeUntil = 0;
-let toolsOpen = false;           /* Tools screen shown (Shift + Jog click) */
+let toolsOpen = false;           /* Tools screen shown (Menu) */
 let toolsSel = 0;                /* highlighted tool */
 let toolsKnob = -1;              /* knob the tools act on; -1 = the Set */
 let pressureMode = AT_POLY;
@@ -842,11 +841,21 @@ function confirmReset() {
     else resetPreset();
 }
 
-/* Tools screen (Shift + Jog click): acts on the shown knob, or on the Set when no knob screen is shown */
+/* Tools screen (Menu): acts on the shown knob, or on the Set when no knob screen is shown.
+   Black layout is global, so it is the same row in both */
 const TOOL_RENAME = 0;
 const TOOL_RESET = 1;
 const TOOL_PANIC = 2;
-const TOOL_NAMES = ['Rename', 'Reset', 'All notes off'];
+const TOOL_LAYOUT = 3;
+const TOOL_COUNT = 4;
+
+function toolLabel(tool) {
+    return ['Rename', 'Reset', 'All notes off', `Black layout: ${blackLayout + 1}`][tool];
+}
+
+function toolSpoken(tool) {
+    return tool === TOOL_LAYOUT ? `Black layout, C sharp on pad ${blackLayout + 1}` : toolLabel(tool);
+}
 
 function toolsTargetText() {
     return toolsKnob >= 0 ? `Knob ${toolsKnob + 1}` : `Set ${preset}`;
@@ -856,7 +865,7 @@ function openTools() {
     toolsKnob = knobScreenActive() ? lastKnob : -1;
     toolsSel = TOOL_RENAME;
     toolsOpen = true;
-    announce(`Tools for ${toolsTargetText()}. ${TOOL_NAMES[toolsSel]}`);
+    announce(`Tools for ${toolsTargetText()}. ${toolSpoken(toolsSel)}`);
 }
 
 function closeTools() {
@@ -872,7 +881,9 @@ function dismissTools() {
 }
 
 function activateTool() {
-    if (toolsSel === TOOL_PANIC) {
+    if (toolsSel === TOOL_LAYOUT) {
+        setBlackLayout((blackLayout + 1) % LAYOUT_COUNT);
+    } else if (toolsSel === TOOL_PANIC) {
         closeTools();
         allNotesOff();
     } else if (toolsSel === TOOL_RESET) {
@@ -1294,8 +1305,7 @@ function setBlackLayout(next) {
     releaseAll();
     blackLayout = next;
     scheduleSave();
-    showNotice(['Black keys:', `C# on pad ${blackLayout + 1}`]);
-    announce(`Black keys: C sharp on pad ${blackLayout + 1}`);
+    announce(`Black layout: C sharp on pad ${blackLayout + 1}`);
 }
 
 function showNotice(lines, ms) {
@@ -1435,6 +1445,20 @@ function shiftOctave(octaves) {
     announceItem(IT_FROM);
 }
 
+/* Menu (the Note/Session button) opens the Tools screen and closes it again; during the reset
+   question it cancels, like Back */
+function handleMenuButton() {
+    if (cancelResetPreset()) return;
+    if (toolsOpen) {
+        closeTools();
+        announce('Tools closed');
+        return;
+    }
+    if (helpOpen) return;
+    endNative();
+    openTools();
+}
+
 function handleCC(cc, value) {
     if (cc === MoveShift) {
         shiftHeld = value > 0;
@@ -1450,28 +1474,15 @@ function handleCC(cc, value) {
     }
 
     /* Jog click toggles between moving the selection and editing its value.
-       Shift + jog click opens the Tools screen; with Vol touched it is Schwung's exit combo */
+       Shift + jog click does nothing here; with Vol touched it is Schwung's exit combo */
     if (cc === MoveMainButton) {
+        if (shiftHeld) return;
         if (resetPending) {
-            if (value > 0) {
-                if (shiftHeld) cancelResetPreset();
-                else confirmReset();
-            }
+            if (value > 0) confirmReset();
             return;
         }
         if (toolsOpen) {
-            if (value > 0) {
-                if (shiftHeld) {
-                    closeTools();
-                    announce('Tools closed');
-                } else {
-                    activateTool();
-                }
-            }
-            return;
-        }
-        if (value > 0 && shiftHeld) {
-            if (!helpOpen) openTools();
+            if (value > 0) activateTool();
             return;
         }
         if (knobScreenActive()) {
@@ -1502,8 +1513,8 @@ function handleCC(cc, value) {
         if (delta === 0) return;
         if (cancelResetPreset()) return;
         if (toolsOpen) {
-            toolsSel = clamp(toolsSel + delta, 0, TOOL_NAMES.length - 1);
-            announce(TOOL_NAMES[toolsSel]);
+            toolsSel = clamp(toolsSel + delta, 0, TOOL_COUNT - 1);
+            announce(toolSpoken(toolsSel));
             return;
         }
         if (knobScreenActive()) {
@@ -1580,15 +1591,17 @@ function handleCC(cc, value) {
         return;
     }
 
+    if (cc === MoveMenu) {
+        handleMenuButton();
+        return;
+    }
+
     if (toolsOpen && (cc === MoveLeft || cc === MoveRight)) return;   /* the tools act on the bank shown when opened */
     if (cc === MoveUp) shiftOctave(1);
     else if (cc === MoveDown) shiftOctave(-1);
     else if (cc === MoveRight) setKnobBank(1);
     else if (cc === MoveLeft) setKnobBank(0);
-    else if (cc === MoveMenu) {
-        endNative();
-        setBlackLayout((blackLayout + 1) % LAYOUT_COUNT);
-    } else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(MoveRow1 - cc + 1);
+    else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(MoveRow1 - cc + 1);
 }
 
 globalThis.onMidiMessageInternal = function (data) {
@@ -1808,8 +1821,8 @@ function drawResetConfirm() {
 
 function drawTools() {
     print(2, 0, `Tools: ${toolsTargetText()}`, 1);
-    TOOL_NAMES.forEach((name, i) => drawText(2, 14 + i * 12, name, toolsSel === i));
-    print(2, 52, 'Back: close', 1);
+    for (let i = 0; i < TOOL_COUNT; i++) drawText(2, 11 + i * 10, toolLabel(i), toolsSel === i);
+    print(2, 54, 'Menu/Back: close', 1);
 }
 
 function drawUI() {
@@ -1821,7 +1834,7 @@ function drawUI() {
         drawTextEntry();
         return;
     }
-    /* A notice (All notes off, Menu) takes the whole screen; the screen underneath is untouched
+    /* A notice (All notes off) takes the whole screen; the screen underneath is untouched
        and comes back when the notice ends */
     if (Date.now() < noticeUntil) {
         const top = noticeLines[2] ? 14 : noticeLines[1] ? 20 : 26;
