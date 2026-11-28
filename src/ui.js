@@ -57,9 +57,11 @@
  *   Knob touch (Ch = Auto and Out = Move or Move+USB): the knobs and the screen go to Move (co-run
  *                       with Move's native editor), the knob does its native job on the selected
  *                       track. Back, a jog turn or click, or NATIVE_HOLD_MS after the last release
- *                       returns (the LEDs under the knobs are cleared); a Back within 1 s of the
- *                       return is ignored, so it does not exit the module. Shift + touch opens the
+ *                       returns (the LEDs under the knobs are cleared). Shift + touch opens the
  *                       module's own knob screen instead (below), which stays while Shift is held
+ *   Back                a Back within 1 s of any screen going away (knob screen, notice, help, Tools,
+ *                       reset question, name keyboard, Move's screen) is ignored, so it does not
+ *                       exit the module
  *   Knob touch          the knob screen replaces the main screen while the knob is held and for 1.2 s
  *                       after: Name / Ch / CC / Value of that knob. Jog turn picks the row, jog click
  *                       edits it ("(editing)" top right; Name opens the name keyboard instead).
@@ -1085,12 +1087,10 @@ function handleKnobTouch(knob, touched) {
    Capture / Undo / Mute / Delete hands over the screen only, so Move shows its own feedback; the
    module keeps all the inputs (including the knob touch notes and the buttons, which it forwards
    to Move itself so it can see the releases). Back (consumed by Schwung), a jog turn or click, or
-   a hold time after the last release (knob or button) returns to the module's screen; a Back
-   within BACK_GUARD_MS of that return is ignored, so a late press does not exit the module.
+   a hold time after the last release (knob or button) returns to the module's screen (the LEDs under
+   the knobs are then cleared, as Move may have lit them).
    Shift + touch opens the module's knob screen */
 const NATIVE_HOLD_MS = 2000;
-const BACK_GUARD_MS = 1000;
-let backIgnoreUntil = 0;
 const KNOB_LED_CLEARS = 3;       /* Move may still repaint the rings right after the hand-back */
 const KNOB_LED_CLEAR_MS = 100;
 let knobLedClearsLeft = 0;
@@ -1159,13 +1159,10 @@ function endNative() {
     if (typeof shadow_corun_state === 'function' && shadow_corun_state()) shadow_corun_end();
     closeKnobScreen();
     lastDraw = 0;
-    if (nativeKnobs) {
-        clearKnobLeds();
-        knobLedClearsLeft = KNOB_LED_CLEARS;
-        knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
-    }
+    clearKnobLeds();
+    knobLedClearsLeft = KNOB_LED_CLEARS;
+    knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
     nativeKnobs = false;
-    backIgnoreUntil = Date.now() + BACK_GUARD_MS;
 }
 
 /* True when the touch belongs to Move */
@@ -1198,6 +1195,25 @@ function pollNative() {
         return;
     }
     if (!nativeTouched.includes(true) && forwardedHeld.size === 0 && Date.now() >= nativeUntil) endNative();
+}
+
+/* A Back within BACK_GUARD_MS of any screen going away (knob screen, notice, help, Tools, reset
+   question, name keyboard, Move's screen) is ignored: the user may have meant it for that screen,
+   which can also vanish by itself a moment before the press arrives. Only the main screen is
+   left after that, so such a Back must not exit the module */
+const BACK_GUARD_MS = 1000;
+let backIgnoreUntil = 0;
+let overlayShown = false;
+
+function overlayActive() {
+    return nativeActive || helpOpen || toolsOpen || resetPending || isTextEntryActive() ||
+        Date.now() < noticeUntil || knobScreenActive();
+}
+
+function pollOverlay() {
+    const shown = overlayActive();
+    if (overlayShown && !shown) backIgnoreUntil = Date.now() + BACK_GUARD_MS;
+    overlayShown = shown;
 }
 
 function announceKnobRow(prefix = '') {
@@ -1348,7 +1364,7 @@ function handleForwardedButton(cc, value) {
         dismissTools();
         if (canHandOver()) beginHandOver(false);
         forwardToMove(cc, value);
-        announce(`${button.name}, Track ${autoChannel()}`);
+        announce(`${shiftInjected ? 'Shift plus ' : ''}${button.name}, Track ${autoChannel()}`);
     } else if (forwardToMove(cc, value) && nativeActive) {
         nativeUntil = Math.max(nativeUntil, Date.now() + button.holdMs);
     }
@@ -1445,8 +1461,12 @@ function handleCC(cc, value) {
         }
         if (toolsOpen) {
             if (value > 0) {
-                if (shiftHeld) closeTools();
-                else activateTool();
+                if (shiftHeld) {
+                    closeTools();
+                    announce('Tools closed');
+                } else {
+                    activateTool();
+                }
             }
             return;
         }
@@ -1523,7 +1543,10 @@ function handleCC(cc, value) {
         return;
     }
 
-    if (cc === MoveBack) pollNative();   /* the Back that ended a hand-over must not count as an exit */
+    if (cc === MoveBack) {   /* a screen that just ended (by itself or by this hand-over) must not count as an exit */
+        pollNative();
+        pollOverlay();
+    }
     if (cc === MoveBack && cancelResetPreset()) return;
 
     if (cc === MoveBack && toolsOpen) {
@@ -1891,6 +1914,7 @@ globalThis.init = function () {
     nativeActive = false;
     nativeKnobs = false;
     backIgnoreUntil = 0;
+    overlayShown = false;
     knobLedClearsLeft = 0;
     closeKnobScreen();
     knobSel = KR_VALUE;
@@ -1959,6 +1983,7 @@ globalThis.tick = function () {
     updateTransportLeds();
     updateLeds();
     pollNative();
+    pollOverlay();
     pollKnobLeds();
     if (shiftHeld && knobScreenActive()) holdKnobScreen();   /* the knob screen stays while Shift is held */
     if (!nativeActive) drawUI();
