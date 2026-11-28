@@ -1532,18 +1532,29 @@ function pollMenuHold() {
    The LEDs of everything but the pads are Move's too */
 const MOVE_MODE_KEEP = ['CORUN_GRP_PADS', 'CORUN_GRP_MENU', 'CORUN_GRP_NAV_UP', 'CORUN_GRP_NAV_DOWN',
     'CORUN_GRP_STEPS', 'CORUN_GRP_SHIFT', 'CORUN_GRP_SAMPLE'];
+/* Every group Schwung knows (it does not export CORUN_GRP_ALL to JS, so the mask is built here) */
+const CORUN_ALL_GROUPS = ['OLED', 'PADS', 'STEPS', 'JOG', 'TRACK_BUTTONS', 'KNOBS', 'MASTER', 'SHIFT', 'BACK', 'MENU',
+    'TOUCH', 'MUTE', 'PLAY', 'REC', 'SAMPLE', 'LOOP', 'COPY', 'DELETE', 'UNDO', 'CAPTURE',
+    'NAV_UP', 'NAV_DOWN', 'NAV_LEFT', 'NAV_RIGHT'].map(name => 'CORUN_GRP_' + name);
+
+/* OR of the named CORUN_GRP_* globals; null when one of them is missing */
+function groupMask(names) {
+    let mask = 0;
+    for (const name of names) {
+        if (typeof globalThis[name] !== 'number') return null;
+        mask |= globalThis[name];
+    }
+    return mask;
+}
 
 /* The co-run masks, or null when this Schwung (or the Out setting) cannot do Move mode */
 function moveModeMasks() {
     if (!canHandOver() || typeof shadow_corun_set_led_cede_mask !== 'function' ||
-        typeof CORUN_F_OWN_BACK !== 'number' || typeof CORUN_GRP_ALL !== 'number' ||
-        typeof CORUN_GRP_PADS !== 'number') return null;
-    let keep = 0;
-    for (const name of MOVE_MODE_KEEP) {
-        if (typeof globalThis[name] !== 'number') return null;
-        keep |= globalThis[name];
-    }
-    return { cede: CORUN_GRP_ALL & ~keep, ledCede: CORUN_GRP_ALL & ~CORUN_GRP_PADS };
+        typeof CORUN_F_OWN_BACK !== 'number') return null;
+    const all = groupMask(CORUN_ALL_GROUPS);
+    const keep = groupMask(MOVE_MODE_KEEP);
+    if (all === null || keep === null) return null;
+    return { cede: all & ~keep, ledCede: all & ~CORUN_GRP_PADS };
 }
 
 function setMoveShift(on) {
