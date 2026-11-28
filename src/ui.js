@@ -37,32 +37,29 @@
  *                       the chosen preset, no program change is sent; From = lowest note, Prg = program change 0-127)
  *                       Out = output target, AT = pad pressure: Off / Poly AT / Channel AT /
  *                       CC1 / CC2 ... CC127 (pressure sent as that CC)
- *   Shift + Jog click   with the Set item highlighted: rename the Set with Schwung's on-screen
- *                       keyboard (the whole name, up to 16 characters, is shown after "Set:")
+ *   Shift + Jog click   Tools screen for the Set (or, when the knob screen is shown, for that knob):
+ *                       Rename (Schwung's on-screen keyboard), Reset (asks for a jog click to confirm,
+ *                       Back / jog turn cancels) and All notes off (CC 123 on all channels to the
+ *                       selected output(s)). Jog turn picks, jog click runs, Back closes; touching a knob
+ *                       or pressing Capture / Undo / Mute / Delete closes it
  *   Menu                black key layout: C# on the second pad (2, default) or on the first pad (1,
  *                       one more black key fits)
- *   Shift + Delete (X)  reset the active Set (name and values) to the defaults: the first press
- *                       shows a confirmation on the screen, a second Shift + Delete press resets,
- *                       Back / jog cancels. On the knob screen only
- *                       that knob (of the shown bank) is reset: name, Ch, CC and value
  *   Back                exit the module
  *   Play / Record       passed through to Move (module.json button_passthrough 85, 86); their LEDs
  *                       follow the transport state tracked by the module
- *   Capture / Undo      sent to Move only (not to USB), whatever the Ch setting, to the track selected
- *                       on Move; the display shows "Capture sent" and "Track N" (plus the
- *                       new tempo when Move's tempo changed) or "Undo sent" for a moment. Such notices
- *                       (also Mute, Delete, Menu and Shift+Mute) take the whole screen for 2.5 s, then the screen
- *                       that was shown before returns; a lingering knob screen gets its 1.2 s again
- *   Mute                sent to Move only (not to USB); the display shows "Mute/unmute sent" and "Track N"
- *   Delete (X)          without Shift sent to Move only (not to USB); the display shows "Delete sent" and "Track N"
- *   Shift + Mute        All MIDI notes off (CC 123 on all channels) to the selected output(s)
+ *   Capture / Undo /    sent to Move only (not to USB), whatever the Ch setting, to the track selected
+ *   Mute / Delete (X)   on Move, with Shift too (Shift is injected around the button, so Move's own
+ *                       Shift variants work). The screen goes to Move (co-run) while the button is held
+ *                       and for a moment after, so Move shows its own feedback; then the module's
+ *                       screen returns. Menu and All notes off show a notice for 2.5 s instead; a
+ *                       lingering knob screen gets its 1.2 s again
  *   Knobs 1-8           send MIDI CC (bank L default CC 71-78, bank R CC 79-86, relative -> absolute 0..127)
  *   Knob touch (Ch = Auto and Out = Move or Move+USB): the knobs and the screen go to Move (co-run
  *                       with Move's native editor), the knob does its native job on the selected
  *                       track. Back, a jog turn or click, or NATIVE_HOLD_MS after the last release
  *                       returns (the LEDs under the knobs are cleared); a Back within 1 s of the
  *                       return is ignored, so it does not exit the module. Shift + touch opens the
- *                       module's own knob screen instead (below)
+ *                       module's own knob screen instead (below), which stays while Shift is held
  *   Knob touch          the knob screen replaces the main screen while the knob is held and for 1.2 s
  *                       after: Name / Ch / CC / Value of that knob. Jog turn picks the row, jog click
  *                       edits it ("(editing)" top right; Name opens the name keyboard instead).
@@ -140,9 +137,7 @@ const LAYOUT_COUNT = BLACK_OFFSETS.length;
 const DEFAULT_BLACK_LAYOUT = 1;
 
 const ALL_NOTES_OFF_CC = 123;
-const NOTICE_MS = 2500;          /* how long a "sent" message stays on screen */
-const CAPTURE_WATCH_MS = 2500;   /* after Capture, how long Move's tempo is watched for a change */
-const TEMPO_CHANGE_MIN = 0.05;   /* BPM difference counted as a changed tempo */
+const NOTICE_MS = 2500;          /* how long a notice stays on screen */
 const KNOB_COUNT = 8;
 const KNOB_CC_FIRST = MoveKnob1; /* MoveKnob1..MoveKnob8 = CC 71..78 */
 const KNOB_TOUCH_FIRST = MoveKnob1Touch;   /* knob touch = notes 0..7 */
@@ -201,9 +196,7 @@ const HELP_LINES = [
     'Touch knob: edit it',
     'Mute/X: to Move',
     'Capture/Undo: to Move',
-    'Shift+Mute: panic',
-    'Shift+X: reset Set',
-    'Shift+X: reset knob',
+    'Shift+Click: tools',
     'Play/Rec: to Move',
     'Back: exit module'
 ];
@@ -228,12 +221,13 @@ let helpTop = 0;                 /* first visible help line */
 let editing = false;             /* jog changes the value of selItem instead of moving the selection */
 let output = OUT_MOVE;
 let blackLayout = DEFAULT_BLACK_LAYOUT;             /* index into BLACK_OFFSETS; global, not part of a preset */
-let resetPending = false;        /* Shift + Delete pressed once: waiting for the confirming second press */
+let resetPending = false;        /* Reset chosen in the Tools screen: waiting for the confirming jog click */
 let resetKnobSlot = -1;          /* with resetPending: knob slot to reset; -1 = the whole Set */
 let noticeLines = [];            /* message shown in place of the knob info */
 let noticeUntil = 0;
-let captureWatchUntil = 0;
-let captureBaseTempo = 0;
+let toolsOpen = false;           /* Tools screen shown (Shift + Jog click) */
+let toolsSel = 0;                /* highlighted tool */
+let toolsKnob = -1;              /* knob the tools act on; -1 = the Set */
 let pressureMode = AT_POLY;
 let pressureCC = 1;              /* CC number used in AT_CC mode, 1..127 */
 let shiftHeld = false;
@@ -820,16 +814,16 @@ function askResetPreset() {
     resetPending = true;
     resetKnobSlot = -1;
     editing = false;
-    announce(`Reset Set ${presetSpeech()} to defaults? Press Shift plus Delete again to confirm, Back to cancel`);
+    announce(`Reset Set ${presetSpeech()} to defaults? Click the jog again to confirm, Back to cancel`);
 }
 
-/* Shift + Delete on the knob screen: only the shown knob (of the bank shown) is reset */
+/* Tools on the knob screen: only that knob (of the bank shown) is reset */
 function askResetKnob() {
     resetPending = true;
     resetKnobSlot = knobSlot(lastKnob);
     knobEditing = false;
     announce(`Reset knob ${lastKnob + 1}, bank ${KNOB_BANK_SPOKEN[knobBank]}, to defaults? ` +
-        'Press Shift plus Delete again to confirm, Back to cancel');
+        'Click the jog again to confirm, Back to cancel');
 }
 
 function cancelResetPreset() {
@@ -838,6 +832,60 @@ function cancelResetPreset() {
     resetKnobSlot = -1;
     announce('Reset cancelled');
     return true;
+}
+
+function confirmReset() {
+    closeTools();
+    if (resetKnobSlot >= 0) resetKnob();
+    else resetPreset();
+}
+
+/* Tools screen (Shift + Jog click): acts on the shown knob, or on the Set when no knob screen is shown */
+const TOOL_RENAME = 0;
+const TOOL_RESET = 1;
+const TOOL_PANIC = 2;
+const TOOL_NAMES = ['Rename', 'Reset', 'All notes off'];
+
+function toolsTargetText() {
+    return toolsKnob >= 0 ? `Knob ${toolsKnob + 1}` : `Set ${preset}`;
+}
+
+function openTools() {
+    toolsKnob = knobScreenActive() ? lastKnob : -1;
+    toolsSel = TOOL_RENAME;
+    toolsOpen = true;
+    announce(`Tools for ${toolsTargetText()}. ${TOOL_NAMES[toolsSel]}`);
+}
+
+function closeTools() {
+    toolsOpen = false;
+    toolsKnob = -1;
+}
+
+/* Closes the Tools screen together with a reset question that came from it */
+function dismissTools() {
+    closeTools();
+    resetPending = false;
+    resetKnobSlot = -1;
+}
+
+function activateTool() {
+    if (toolsSel === TOOL_PANIC) {
+        closeTools();
+        allNotesOff();
+    } else if (toolsSel === TOOL_RESET) {
+        if (toolsKnob >= 0) {
+            lastKnob = toolsKnob;
+            askResetKnob();
+        } else {
+            askResetPreset();
+        }
+    } else {
+        const knob = toolsKnob;
+        closeTools();
+        if (knob >= 0) renameKnob(knob);
+        else renamePreset();
+    }
 }
 
 /* Name, channel, CC and value of one knob back to the defaults; nothing is sent */
@@ -957,9 +1005,10 @@ function setKnobBank(bank) {
 }
 
 /* The knob screen replaces the main screen while a knob is touched or being edited, and for
-   INFO_HOLD_MS after the last touch or jog action there; help and the reset question win */
+   INFO_HOLD_MS after the last touch or jog action there (kept while Shift is held, see tick);
+   help, the Tools screen and the reset question win */
 function knobScreenActive() {
-    if (lastKnob < 0 || helpOpen || resetPending || isTextEntryActive()) return false;
+    if (lastKnob < 0 || helpOpen || resetPending || toolsOpen || isTextEntryActive()) return false;
     return knobTouched[lastKnob] || knobEditing || Date.now() < infoUntil;
 }
 
@@ -1031,12 +1080,13 @@ function handleKnobTouch(knob, touched) {
     else holdKnobScreen();
 }
 
-/* Native knobs: with Ch = Auto and Move as an output, touching a knob hands the knobs and the
-   screen to Move (co-run), so the knob does what it does natively on the selected track. The
-   module keeps everything else, including the knob touch notes, which it forwards to Move itself
-   so it can see when the knob is released. Back (consumed by Schwung), a jog turn or click, or
-   NATIVE_HOLD_MS after the last release returns to the module's screen; a Back within
-   BACK_GUARD_MS of that return is ignored, so a late press does not exit the module.
+/* Hand-over to Move: touching a knob (with Ch = Auto and Move as an output) hands the knobs and the
+   screen to Move (co-run), so the knob does what it does natively on the selected track. Pressing
+   Capture / Undo / Mute / Delete hands over the screen only, so Move shows its own feedback; the
+   module keeps all the inputs (including the knob touch notes and the buttons, which it forwards
+   to Move itself so it can see the releases). Back (consumed by Schwung), a jog turn or click, or
+   a hold time after the last release (knob or button) returns to the module's screen; a Back
+   within BACK_GUARD_MS of that return is ignored, so a late press does not exit the module.
    Shift + touch opens the module's knob screen */
 const NATIVE_HOLD_MS = 2000;
 const BACK_GUARD_MS = 1000;
@@ -1047,13 +1097,37 @@ let knobLedClearsLeft = 0;
 let knobLedClearAt = 0;
 const nativeTouched = new Array(KNOB_COUNT).fill(false);
 let nativeActive = false;
+let nativeKnobs = false;         /* the knobs are ceded too, not only the screen */
 let nativeUntil = 0;
 
-function canGoNative() {
-    return autoMode && output !== OUT_USB && !shiftHeld && !knobEditing && !knobTouched.includes(true) &&
-        !helpOpen && !resetPending && typeof shadow_corun_begin_cede === 'function' &&
+function canHandOver() {
+    return output !== OUT_USB && !isTextEntryActive() && typeof shadow_corun_begin_cede === 'function' &&
         typeof shadow_corun_end === 'function' && typeof CORUN_TARGET_MOVE_NATIVE === 'number' &&
         typeof move_midi_inject_to_move === 'function';
+}
+
+function canGoNative() {
+    return autoMode && !shiftHeld && !knobEditing && !knobTouched.includes(true) &&
+        !helpOpen && !resetPending && !toolsOpen && canHandOver();
+}
+
+/* Starts the hand-over, or widens a running one when the knobs are wanted too */
+function beginHandOver(withKnobs) {
+    const groups = CORUN_GRP_OLED | (withKnobs ? CORUN_GRP_KNOBS : 0);
+    if (nativeActive) {
+        if (!withKnobs || nativeKnobs) return;
+        if (typeof shadow_corun_set_cede_mask === 'function') {
+            shadow_corun_set_cede_mask(groups);
+        } else {
+            shadow_corun_end();
+            shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, groups, 0);
+        }
+    } else {
+        shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, groups, 0);
+        nativeActive = true;
+        closeKnobScreen();
+    }
+    nativeKnobs = withKnobs;
 }
 
 function injectKnobTouch(knob, on) {
@@ -1081,23 +1155,28 @@ function endNative() {
         nativeTouched[k] = false;
         injectKnobTouch(k, false);
     }
+    releaseForwarded();
     if (typeof shadow_corun_state === 'function' && shadow_corun_state()) shadow_corun_end();
     closeKnobScreen();
     lastDraw = 0;
-    clearKnobLeds();
-    knobLedClearsLeft = KNOB_LED_CLEARS;
-    knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+    if (nativeKnobs) {
+        clearKnobLeds();
+        knobLedClearsLeft = KNOB_LED_CLEARS;
+        knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+    }
+    nativeKnobs = false;
     backIgnoreUntil = Date.now() + BACK_GUARD_MS;
 }
 
 /* True when the touch belongs to Move */
 function handleNativeTouch(knob, touched) {
     if (touched) {
-        if (!nativeActive) {
-            if (!canGoNative()) return false;
-            shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, CORUN_GRP_OLED | CORUN_GRP_KNOBS, 0);
-            nativeActive = true;
-            closeKnobScreen();
+        if (!nativeActive || !nativeKnobs) {
+            if (!canGoNative()) {
+                endNative();   /* the module's knob screen is about to be shown */
+                return false;
+            }
+            beginHandOver(true);
         }
         nativeTouched[knob] = true;
         injectKnobTouch(knob, true);
@@ -1118,7 +1197,7 @@ function pollNative() {
         endNative();
         return;
     }
-    if (!nativeTouched.includes(true) && Date.now() >= nativeUntil) endNative();
+    if (!nativeTouched.includes(true) && forwardedHeld.size === 0 && Date.now() >= nativeUntil) endNative();
 }
 
 function announceKnobRow(prefix = '') {
@@ -1211,28 +1290,68 @@ function showNotice(lines, ms) {
     noticeUntil = until;
 }
 
-function moveTempo() {
-    const info = moveInfo();
-    return info && info.tempo > 0 ? info.tempo : 0;
-}
-
-function formatTempo(tempo) {
-    return String(Math.round(tempo * 10) / 10);
-}
-
-/* Capture / Undo / Mute are no longer passed through by the host: they are forwarded here, and
-   only when Move is an output target, so external synths never see them */
+/* Capture / Undo / Mute / Delete are not passed through by the host: they are forwarded here,
+   only when Move is an output target, so external synths never see them. While one is held, or
+   shortly after, the screen belongs to Move (see the hand-over above); the value is how long */
+const FORWARDED_BUTTONS = new Map([
+    [MoveCapture, { name: 'Capture', holdMs: 2500 }],
+    [MoveUndo, { name: 'Undo', holdMs: 1500 }],
+    [MoveMute, { name: 'Mute', holdMs: 1500 }],
+    [MoveDelete, { name: 'Delete', holdMs: 1500 }]
+]);
 const forwardedHeld = new Set();
+let shiftInjected = false;       /* Shift is held on Move's side, injected for a forwarded button */
 
+function canForward() {
+    return output !== OUT_USB && typeof move_midi_inject_to_move === 'function';
+}
+
+/* A button pressed with Shift reaches Move with Shift too (Shift is otherwise never passed on) */
 function forwardToMove(cc, value) {
     if (value > 0) {
-        if (output === OUT_USB || typeof move_midi_inject_to_move !== 'function') return false;
+        if (!canForward()) return false;
+        if (shiftHeld && !shiftInjected) {
+            move_midi_inject_to_move([0x0B, MidiCC, MoveShift, 127]);
+            shiftInjected = true;
+        }
         forwardedHeld.add(cc);
     } else if (!forwardedHeld.delete(cc)) {
         return false;
     }
     move_midi_inject_to_move([0x0B, MidiCC, cc, value]);
+    if (forwardedHeld.size === 0) releaseInjectedShift();
     return true;
+}
+
+function releaseInjectedShift() {
+    if (!shiftInjected) return;
+    shiftInjected = false;
+    move_midi_inject_to_move([0x0B, MidiCC, MoveShift, 0]);
+}
+
+/* Lets go of every forwarded button still held, e.g. when the hand-over or the module ends */
+function releaseForwarded() {
+    if (typeof move_midi_inject_to_move === 'function') {
+        for (const cc of forwardedHeld) move_midi_inject_to_move([0x0B, MidiCC, cc, 0]);
+        releaseInjectedShift();
+    }
+    forwardedHeld.clear();
+    shiftInjected = false;
+}
+
+function handleForwardedButton(cc, value) {
+    const button = FORWARDED_BUTTONS.get(cc);
+    if (value > 0) {
+        if (!canForward()) return;
+        /* The screen is about to go to Move: whatever the module showed gives way */
+        helpOpen = false;
+        dismissTools();
+        if (canHandOver()) beginHandOver(false);
+        forwardToMove(cc, value);
+        announce(`${button.name}, Track ${autoChannel()}`);
+    } else if (forwardToMove(cc, value) && nativeActive) {
+        nativeUntil = Math.max(nativeUntil, Date.now() + button.holdMs);
+    }
 }
 
 /* CC 123 on all 16 channels to the selected output(s), after releasing the held pads */
@@ -1241,42 +1360,6 @@ function allNotesOff() {
     for (let ch = 0; ch < 16; ch++) sendMidi(MidiCC | ch, ALL_NOTES_OFF_CC, 0);
     showNotice(['All notes off']);
     announce('All notes off');
-}
-
-/* The Move track that receives the forwarded buttons: the track selected on Move */
-function moveTrackText() {
-    return `Track ${autoChannel()}`;
-}
-
-function sentNotice(text, ms) {
-    showNotice([text, moveTrackText()], ms);
-    announce(`${text}, ${moveTrackText()}`);
-}
-
-function handleCapture() {
-    captureBaseTempo = moveTempo();
-    captureWatchUntil = Date.now() + CAPTURE_WATCH_MS;
-    sentNotice('Capture sent', CAPTURE_WATCH_MS);
-}
-
-function handleUndo() {
-    captureWatchUntil = 0;
-    sentNotice('Undo sent');
-}
-
-/* Move does not report whether a capture worked; a changed set tempo is the only visible result */
-function pollCapture() {
-    if (!captureWatchUntil) return;
-    const now = Date.now();
-    if (now >= captureWatchUntil) {
-        captureWatchUntil = 0;
-        return;
-    }
-    const tempo = moveTempo();
-    if (captureBaseTempo <= 0 || tempo <= 0 || Math.abs(tempo - captureBaseTempo) < TEMPO_CHANGE_MIN) return;
-    captureWatchUntil = 0;
-    showNotice(['Capture sent', moveTrackText(), `Tempo ${formatTempo(tempo)}`]);
-    announce(`Tempo ${formatTempo(tempo)}`);
 }
 
 function sendProgramChange(value) {
@@ -1342,24 +1425,40 @@ function handleCC(cc, value) {
         return;
     }
 
-    /* While Move has the knobs and the screen, a jog turn or click only brings the module's screen
-       back; knob CCs (stragglers from before the hand-over) change nothing on the hidden screen */
+    /* While Move has the screen, a jog turn or click only brings the module's screen back; with the
+       knobs ceded too, knob CCs (stragglers from before the hand-over) change nothing */
     if (nativeActive) {
         if ((cc === MoveMainKnob || cc === MoveMainButton) && value > 0) endNative();
-        if (cc === MoveMainKnob || cc === MoveMainButton || (cc >= KNOB_CC_FIRST && cc < KNOB_CC_FIRST + KNOB_COUNT)) return;
+        if (cc === MoveMainKnob || cc === MoveMainButton) return;
+        if (nativeKnobs && cc >= KNOB_CC_FIRST && cc < KNOB_CC_FIRST + KNOB_COUNT) return;
     }
 
     /* Jog click toggles between moving the selection and editing its value.
-       Shift + jog click renames the Set; with Vol touched it is Schwung's exit combo */
+       Shift + jog click opens the Tools screen; with Vol touched it is Schwung's exit combo */
     if (cc === MoveMainButton) {
-        if (value > 0 && cancelResetPreset()) return;
-        if (knobScreenActive()) {
-            if (value > 0 && !shiftHeld) knobJogClick();
+        if (resetPending) {
+            if (value > 0) {
+                if (shiftHeld) cancelResetPreset();
+                else confirmReset();
+            }
+            return;
+        }
+        if (toolsOpen) {
+            if (value > 0) {
+                if (shiftHeld) closeTools();
+                else activateTool();
+            }
             return;
         }
         if (value > 0 && shiftHeld) {
-            if (!helpOpen && selItem === IT_PRESET) renamePreset();
-        } else if (value > 0) {
+            if (!helpOpen) openTools();
+            return;
+        }
+        if (knobScreenActive()) {
+            if (value > 0) knobJogClick();
+            return;
+        }
+        if (value > 0) {
             if (helpOpen) {
                 helpOpen = false;
                 announce('Help closed');
@@ -1369,8 +1468,7 @@ function handleCC(cc, value) {
                 announce(`Help. ${HELP_LINES[0]}`);
             } else if (!editing) {
                 editing = true;
-                announce(selItem === IT_PRESET ? 'Editing Preset. Shift plus jog click renames the Set'
-                    : `Editing ${ITEM_NAMES[selItem]}`);
+                announce(`Editing ${ITEM_NAMES[selItem]}`);
             } else {
                 editing = false;
                 announceItem(selItem);
@@ -1383,6 +1481,11 @@ function handleCC(cc, value) {
         const delta = decodeDelta(value);
         if (delta === 0) return;
         if (cancelResetPreset()) return;
+        if (toolsOpen) {
+            toolsSel = clamp(toolsSel + delta, 0, TOOL_NAMES.length - 1);
+            announce(TOOL_NAMES[toolsSel]);
+            return;
+        }
         if (knobScreenActive()) {
             knobJogTurn(delta);
             return;
@@ -1407,38 +1510,8 @@ function handleCC(cc, value) {
 
     if (cc >= MoveRow4 && cc <= MoveRow1 && Date.now() < trackIgnoreUntil) return;
 
-    if (cc === MoveCapture || cc === MoveUndo) {
-        if (!forwardToMove(cc, value) || value === 0) return;
-        if (cc === MoveCapture) handleCapture();
-        else handleUndo();
-        return;
-    }
-
-    if (cc === MoveMute) {
-        if (value > 0 && shiftHeld) {
-            allNotesOff();
-        } else if (forwardToMove(cc, value) && value > 0) {
-            sentNotice('Mute/unmute sent');
-        }
-        return;
-    }
-
-    /* Delete without Shift goes to Move (its release too); Shift + Delete resets */
-    if (cc === MoveDelete) {
-        if (value === 0 || !shiftHeld) {
-            if (forwardToMove(cc, value) && value > 0) {
-                sentNotice('Delete sent');
-            }
-        } else if (!helpOpen) {
-            if (resetPending) {
-                if (resetKnobSlot >= 0) resetKnob();
-                else resetPreset();
-            } else if (knobScreenActive()) {
-                askResetKnob();
-            } else {
-                askResetPreset();
-            }
-        }
+    if (FORWARDED_BUTTONS.has(cc)) {
+        handleForwardedButton(cc, value);
         return;
     }
 
@@ -1452,6 +1525,12 @@ function handleCC(cc, value) {
 
     if (cc === MoveBack) pollNative();   /* the Back that ended a hand-over must not count as an exit */
     if (cc === MoveBack && cancelResetPreset()) return;
+
+    if (cc === MoveBack && toolsOpen) {
+        closeTools();
+        announce('Tools closed');
+        return;
+    }
 
     if (cc === MoveBack && helpOpen) {
         helpOpen = false;
@@ -1478,12 +1557,15 @@ function handleCC(cc, value) {
         return;
     }
 
+    if (toolsOpen && (cc === MoveLeft || cc === MoveRight)) return;   /* the tools act on the bank shown when opened */
     if (cc === MoveUp) shiftOctave(1);
     else if (cc === MoveDown) shiftOctave(-1);
     else if (cc === MoveRight) setKnobBank(1);
     else if (cc === MoveLeft) setKnobBank(0);
-    else if (cc === MoveMenu) setBlackLayout((blackLayout + 1) % LAYOUT_COUNT);
-    else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(MoveRow1 - cc + 1);
+    else if (cc === MoveMenu) {
+        endNative();
+        setBlackLayout((blackLayout + 1) % LAYOUT_COUNT);
+    } else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(MoveRow1 - cc + 1);
 }
 
 globalThis.onMidiMessageInternal = function (data) {
@@ -1501,6 +1583,7 @@ globalThis.onMidiMessageInternal = function (data) {
     /* Knob touch: handled before the filters, which drop capacitive touch */
     if ((type === MidiNoteOn || type === MidiNoteOff) &&
         data[1] >= KNOB_TOUCH_FIRST && data[1] < KNOB_TOUCH_FIRST + KNOB_COUNT) {
+        if (type === MidiNoteOn && data[2] > 0 && toolsOpen) dismissTools();
         if (handleNativeTouch(data[1] - KNOB_TOUCH_FIRST, type === MidiNoteOn && data[2] > 0)) return;
         handleKnobTouch(data[1] - KNOB_TOUCH_FIRST, type === MidiNoteOn && data[2] > 0);
         return;
@@ -1626,10 +1709,9 @@ function labelWidth(label) {
     return w;
 }
 
-/* Bottom row of the main screen: the rename hint or the active knob bank */
+/* Bottom row of the main screen: the active knob bank */
 function drawBottomInfo() {
-    if (selItem === IT_PRESET && editing) print(2, 50, 'Shift+Click: rename', 1);
-    else print(2, 50, `CC bank: ${KNOB_BANK_SPOKEN[knobBank]}`, 1);
+    print(2, 50, `CC bank: ${KNOB_BANK_SPOKEN[knobBank]}`, 1);
 }
 
 /* "Label: value" row of the knob screen; same highlighting as drawItem */
@@ -1697,8 +1779,14 @@ function drawResetConfirm() {
         print(2, 14, 'Name and values go', 1);
     }
     print(2, 24, 'back to defaults.', 1);
-    print(2, 40, 'Shift+X again: reset', 1);
-    print(2, 52, 'Back/jog: cancel', 1);
+    print(2, 40, 'Jog click: reset', 1);
+    print(2, 52, 'Back/turn: cancel', 1);
+}
+
+function drawTools() {
+    print(2, 0, `Tools: ${toolsTargetText()}`, 1);
+    TOOL_NAMES.forEach((name, i) => drawText(2, 14 + i * 12, name, toolsSel === i));
+    print(2, 52, 'Back: close', 1);
 }
 
 function drawUI() {
@@ -1710,7 +1798,7 @@ function drawUI() {
         drawTextEntry();
         return;
     }
-    /* A notice (Capture, Undo, ...) takes the whole screen; the screen underneath is untouched
+    /* A notice (All notes off, Menu) takes the whole screen; the screen underneath is untouched
        and comes back when the notice ends */
     if (Date.now() < noticeUntil) {
         const top = noticeLines[2] ? 14 : noticeLines[1] ? 20 : 26;
@@ -1723,6 +1811,10 @@ function drawUI() {
     }
     if (resetPending) {
         drawResetConfirm();
+        return;
+    }
+    if (toolsOpen) {
+        drawTools();
         return;
     }
     if (knobScreenActive()) {
@@ -1773,8 +1865,8 @@ globalThis.init = function () {
     lastTransportPoll = 0;
     lastTransportLed = 0;
     noticeUntil = 0;
-    captureWatchUntil = 0;
     forwardedHeld.clear();
+    shiftInjected = false;
     lit.fill(-1);
     held.fill(null);
     clearPressure();
@@ -1792,9 +1884,12 @@ globalThis.init = function () {
     helpTop = 0;
     resetPending = false;
     resetKnobSlot = -1;
+    toolsOpen = false;
+    toolsKnob = -1;
     knobTouched.fill(false);
     nativeTouched.fill(false);
     nativeActive = false;
+    nativeKnobs = false;
     backIgnoreUntil = 0;
     knobLedClearsLeft = 0;
     closeKnobScreen();
@@ -1823,6 +1918,7 @@ function shutdown() {
     if (shutDown) return;
     shutDown = true;
     endNative();
+    releaseForwarded();
     closeTextEntry();
     releaseAll();
     for (let i = 0; i < 32; i++) setLED(FIRST_PAD + i, Black, true);
@@ -1859,11 +1955,11 @@ globalThis.tick = function () {
     syncMoveTrack();
     pollStepHold();
     pollTransport();
-    pollCapture();
     tickTextEntry();
     updateTransportLeds();
     updateLeds();
     pollNative();
     pollKnobLeds();
+    if (shiftHeld && knobScreenActive()) holdKnobScreen();   /* the knob screen stays while Shift is held */
     if (!nativeActive) drawUI();
 };
