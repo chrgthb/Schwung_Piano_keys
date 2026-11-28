@@ -50,7 +50,9 @@
  *                       with the module's pads. Holding Menu leaves it; a Menu tap exits the module as
  *                       Back does and presses Menu on Move's behalf (Session mode). Shift + Step 1 / 9 /
  *                       13 and Sample do the same with their own button. The module's screen shows
- *                       "Move mode on / Hold Menu: back / Tap Menu: Session" for 2 s first. Needs
+ *                       "Move mode on / Hold Menu: back / Tap Menu: Session" for 2 s first; once Move
+ *                       has the screen, the Session / Note switch and the four track presses make Move
+ *                       repaint its track and step LEDs, as on exit. Needs
  *                       Out = Move or Move+USB and a Schwung with shadow_corun_set_led_cede_mask
  *   Back                exit the module (in the Move mode Back belongs to Move)
  *   Play / Record       passed through to Move (module.json button_passthrough 85, 86); their LEDs
@@ -265,6 +267,7 @@ const EXIT_SETTLE_MS = 300;      /* wait after the last track press so Move's re
 const EXIT_TRACK_STEP_MS = 100;  /* spacing of the track button presses sent on exit */
 const SESSION_SETTLE_MS = 250;   /* wait after switching Move to Session mode before the track presses */
 let exitSteps = [];              /* pending injected USB-MIDI packets {at, pkt} */
+let repaintSteps = [];           /* the same for the repaint when the Move mode starts */
 
 /* Move mode: everything except the pads, Menu, Up / Down and what is needed to watch Shift, the
    steps and Sample goes to Move (co-run). Menu is held to enter it and held to leave it; a tap in
@@ -530,23 +533,29 @@ function requestTrackSync() {
 function beginExit(replay) {
     let at = Date.now();
     if (typeof move_midi_inject_to_move === 'function') {
-        const track = selectedMoveTrack();
-        const selected = track >= 0 ? track : lastAutoChannel - 1;
-        const order = [0, 1, 2, 3].filter(t => t !== selected).concat(selected);
-        /* The Note/Session toggle (CC 50, labelled Menu in the constants) switches Move to
-           Session mode; the track buttons then bring it back to Note mode with a full repaint */
-        exitSteps.push({ at, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOn] },
-                       { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOff] });
-        at += SESSION_SETTLE_MS;
-        for (const t of order) {
-            const cc = MoveRow1 - t;
-            exitSteps.push({ at, pkt: [0x0B, MidiCC, cc, MidiCCOn] },
-                           { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
-            at += EXIT_TRACK_STEP_MS;
-        }
+        at = queueRepaint(exitSteps, at);
         if (replay) at = queueReplay(replay, at + EXIT_SETTLE_MS);
     }
     exitAt = at + EXIT_SETTLE_MS;
+}
+
+/* Queues the Session / Note switch and the four track presses into steps; returns the time after */
+function queueRepaint(steps, at) {
+    const track = selectedMoveTrack();
+    const selected = track >= 0 ? track : lastAutoChannel - 1;
+    const order = [0, 1, 2, 3].filter(t => t !== selected).concat(selected);
+    /* The Note/Session toggle (CC 50, labelled Menu in the constants) switches Move to
+       Session mode; the track buttons then bring it back to Note mode with a full repaint */
+    steps.push({ at, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOn] },
+               { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOff] });
+    at += SESSION_SETTLE_MS;
+    for (const t of order) {
+        const cc = MoveRow1 - t;
+        steps.push({ at, pkt: [0x0B, MidiCC, cc, MidiCCOn] },
+                   { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
+        at += EXIT_TRACK_STEP_MS;
+    }
+    return at;
 }
 
 /* The button that made the module exit (Shift + step, or a CC) pressed on Move's behalf, now
@@ -1611,6 +1620,19 @@ function startMoveCoRun() {
     }
     shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, masks.cede, CORUN_F_OWN_BACK);
     shadow_corun_set_led_cede_mask(masks.ledCede);
+    /* Move's own track and step LEDs were replaced by the module's and are only repainted when
+       something changes: the Session / Note switch and the track presses make it redraw them */
+    queueRepaint(repaintSteps, Date.now());
+}
+
+function pollRepaint() {
+    const now = Date.now();
+    while (repaintSteps.length && repaintSteps[0].at <= now) move_midi_inject_to_move(repaintSteps.shift().pkt);
+}
+
+/* A repaint cut short must not leave Move in Session mode */
+function finishRepaint() {
+    while (repaintSteps.length) move_midi_inject_to_move(repaintSteps.shift().pkt);
 }
 
 /* Back to the module's own screen and LEDs; Move may have lit the rings under the knobs and
@@ -1620,6 +1642,7 @@ function leaveMoveMode(quiet) {
     const coRun = moveModeStartAt === 0;
     moveMode = false;
     moveModeStartAt = 0;
+    finishRepaint();
     releaseMoveForwarded();
     releaseAll();
     if (coRun && (typeof shadow_corun_state !== 'function' || shadow_corun_state())) shadow_corun_end();
@@ -2175,6 +2198,7 @@ globalThis.init = function () {
     moveModeStartAt = 0;
     menuDownAt = 0;
     moveShiftOn = false;
+    repaintSteps = [];
     moveStepsDown.clear();
     backIgnoreUntil = 0;
     overlayShown = false;
@@ -2248,6 +2272,7 @@ globalThis.tick = function () {
     updateLeds();
     pollNative();
     pollMoveMode();
+    pollRepaint();
     pollMenuHold();
     pollOverlay();
     pollKnobLeds();
