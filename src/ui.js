@@ -120,6 +120,10 @@ const MIDI_IN_FLASH_MS = 100;
 
 const FIRST_PAD = MovePads[0];
 const FIRST_STEP = MoveStep1;   /* step buttons 1-16 = notes 16..31 */
+const PAD_COUNT = 32;
+const STEP_COUNT = 16;
+const CHANNEL_COUNT = 16;        /* one step button per MIDI channel */
+const MIDI_MAX = 127;
 const BASE_NOTE = 48;            /* lowest C at octave offset 0 */
 const FROM_MIN = 0;              /* lowest note of the keyboard */
 const FROM_MAX = 96;
@@ -227,7 +231,6 @@ const HELP_LINES = [
 const HELP_VISIBLE = 4;
 const PRESET_COUNT = 10;
 const NAME_MAX = 16;             /* characters kept of a typed Set name; all of them fit after "Set:" */
-const PRESSURE_CC_MAX = 127;
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const ITEM_NAMES = ['Preset', 'Channel', 'From', 'Program', 'Output', 'Aftertouch', 'Help'];
 const OUT_SPOKEN = ['Move', 'USB', 'Move and USB'];
@@ -293,14 +296,14 @@ const MOVE_EXIT_STEPS = [1, 9, 13];
 let moveMode = false;
 let moveModeStartAt = 0;         /* moveMode is on but the co-run starts only then (the notice is shown); 0 = running */
 let menuDownAt = 0;              /* time Menu was pressed; 0 = not held, MENU_DONE = acted on */
-let moveShiftOn = false;         /* Shift is held on Move's side (mirrored in Move mode) */
+let moveShiftOn = false;         /* Shift is held on Move's side (injected for a forwarded button, mirrored in Move mode) */
 const moveStepsDown = new Set(); /* steps forwarded to Move and not yet released */
 let saveAt = 0;
 let lastSavedText = '';          /* what the settings file holds; an identical save is skipped */
 let refreshCursor = 0;
 let auxCursor = 0;
-const midiInFlashUntil = new Array(16).fill(0);   /* channel 0-15 -> end of its step LED flash */
-const stepDownAt = new Array(16).fill(0);         /* step 0-15 -> time it was pressed; 0 = not held, STEP_DONE = hold done */
+const midiInFlashUntil = new Array(CHANNEL_COUNT).fill(0);   /* channel 0-15 -> end of its step LED flash */
+const stepDownAt = new Array(STEP_COUNT).fill(0);         /* step 0-15 -> time it was pressed; 0 = not held, STEP_DONE = hold done */
 let trackSyncPending = false;
 let forcedTrack = 0;             /* track 1-4 just picked with its button, not yet selected on Move; 0 = none */
 let trackSyncTries = 0;
@@ -311,18 +314,25 @@ let trackIgnoreUntil = 0;
 let boostFrames = 0;
 let lastLedFrame = 0;
 
-const pressure = new Array(32).fill(0);   /* pad index -> latest pressure */
-const pressureSent = new Array(32).fill(0);
+const pressure = new Array(PAD_COUNT).fill(0);   /* pad index -> latest pressure */
+const pressureSent = new Array(PAD_COUNT).fill(0);
 let channelSent = 0;
 let channelSentMask = 0;
 let channelSentCC = null;        /* CC used for the last send; null = channel pressure */
 let lastPressureSend = 0;
 let pressureDirty = false;
 
-const held = new Array(32).fill(null);   /* pad index -> {chs, note} */
-const stepLit = new Array(16).fill(-1);  /* last color sent per step LED */
-const lit = new Array(32).fill(-1);      /* last color sent per pad */
+const held = new Array(PAD_COUNT).fill(null);   /* pad index -> {chs, note} */
+const stepLit = new Array(STEP_COUNT).fill(-1);  /* last color sent per step LED */
+const lit = new Array(PAD_COUNT).fill(-1);       /* last color sent per pad */
 const bankLit = [-1, -1];                /* last brightness sent per bank button (Left, Right) */
+
+/* Forget what was painted, so the next LED frame sends everything again */
+function forgetLeds() {
+    lit.fill(-1);
+    stepLit.fill(-1);
+    bankLit.fill(-1);
+}
 
 /* Pad index -> semitone offset from the base note, or null if unused */
 function padOffset(padIndex) {
@@ -334,7 +344,7 @@ function padOffset(padIndex) {
 }
 
 /* Pad -> note table, rebuilt only when From or the black key layout changed */
-const padNotes = new Array(32).fill(null);
+const padNotes = new Array(PAD_COUNT).fill(null);
 let padNotesFrom = -1;
 let padNotesLayout = -1;
 
@@ -342,10 +352,10 @@ function padNote(padIndex) {
     if (padNotesFrom !== fromNote || padNotesLayout !== blackLayout) {
         padNotesFrom = fromNote;
         padNotesLayout = blackLayout;
-        for (let i = 0; i < 32; i++) {
+        for (let i = 0; i < PAD_COUNT; i++) {
             const offset = padOffset(i);
             const note = offset === null ? -1 : fromNote + offset;
-            padNotes[i] = note >= 0 && note <= 127 ? note : null;
+            padNotes[i] = note >= 0 && note <= MIDI_MAX ? note : null;
         }
     }
     return padNotes[padIndex];
@@ -386,7 +396,7 @@ function autoChannel() {
 function currentChannels() {
     if (autoMode) return [autoChannel()];
     const list = [];
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < CHANNEL_COUNT; i++) {
         if (channelMask & (1 << i)) list.push(i + 1);
     }
     return list;
@@ -468,7 +478,7 @@ function handleStep(index, pressed) {
 
 function pollStepHold() {
     const now = Date.now();
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < STEP_COUNT; i++) {
         if (stepDownAt[i] > 0 && now - stepDownAt[i] >= STEP_HOLD_MS) {
             stepDownAt[i] = STEP_DONE;
             selectSingleChannel(i + 1);
@@ -476,15 +486,43 @@ function pollStepHold() {
     }
 }
 
-/* Move track (1-4) to select: only one picked with a track button, never derived from the channels; 0 = none */
-function targetTrack() {
-    return forcedTrack;
-}
-
 function requestTrackSync() {
     trackSyncPending = true;
     trackSyncTries = 0;
     trackSyncAt = 0;
+}
+
+/* Packets for Move's own controls on cable 0: buttons are CCs, steps and knob touches are notes */
+function ccPacket(cc, value) {
+    return [0x0B, MidiCC, cc, value];
+}
+
+function notePacket(note, on, velocity = 127) {
+    return on ? [0x09, MidiNoteOn, note, velocity] : [0x08, MidiNoteOff, note, 0];
+}
+
+function injectCC(cc, value) {
+    move_midi_inject_to_move(ccPacket(cc, value));
+}
+
+function injectNote(note, on, velocity) {
+    move_midi_inject_to_move(notePacket(note, on, velocity));
+}
+
+/* Track buttons 1-4 are the CCs MoveRow1 down to MoveRow4 */
+function trackButtonCC(track) {
+    return MoveRow1 - (track - 1);
+}
+
+function trackOfButton(cc) {
+    return MoveRow1 - cc + 1;
+}
+
+/* Queues a press and release of a button; returns the time after */
+function queueButtonPress(steps, cc, at) {
+    steps.push({ at, pkt: ccPacket(cc, MidiCCOn) },
+               { at: at + TRACK_PRESS_MS, pkt: ccPacket(cc, MidiCCOff) });
+    return at + TRACK_PRESS_MS;
 }
 
 /* Move only repaints its pads and steps when something changes, and the module's own LEDs
@@ -504,13 +542,8 @@ function beginExit(replay) {
 function queueRepaint(steps, at) {
     /* The Note/Session toggle (CC 50, labelled Menu in the constants) switches Move to
        Session mode; the track button then brings it back to Note mode with a full repaint */
-    steps.push({ at, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOn] },
-               { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOff] });
-    at += SESSION_SETTLE_MS;
-    const cc = MoveRow1 - (autoChannel() - 1);
-    steps.push({ at, pkt: [0x0B, MidiCC, cc, MidiCCOn] },
-               { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
-    return at + TRACK_PRESS_MS;
+    queueButtonPress(steps, MoveMenu, at);
+    return queueButtonPress(steps, trackButtonCC(autoChannel()), at + SESSION_SETTLE_MS);
 }
 
 /* The button that made the module exit (Shift + step, or a CC) pressed on Move's behalf, now
@@ -519,30 +552,29 @@ function queueReplay(replay, at) {
     const press = TRACK_PRESS_MS;
     if (replay.step !== undefined) {
         const note = FIRST_STEP + replay.step;
-        exitSteps.push({ at, pkt: [0x0B, MidiCC, MoveShift, MidiCCOn] },
-                       { at: at + press, pkt: [0x09, MidiNoteOn, note, 127] },
-                       { at: at + 2 * press, pkt: [0x08, MidiNoteOff, note, 0] },
-                       { at: at + 3 * press, pkt: [0x0B, MidiCC, MoveShift, MidiCCOff] });
+        exitSteps.push({ at, pkt: ccPacket(MoveShift, MidiCCOn) },
+                       { at: at + press, pkt: notePacket(note, true) },
+                       { at: at + 2 * press, pkt: notePacket(note, false) },
+                       { at: at + 3 * press, pkt: ccPacket(MoveShift, MidiCCOff) });
         return at + 3 * press;
     }
-    exitSteps.push({ at, pkt: [0x0B, MidiCC, replay.cc, MidiCCOn] },
-                   { at: at + press, pkt: [0x0B, MidiCC, replay.cc, MidiCCOff] });
-    return at + press;
+    return queueButtonPress(exitSteps, replay.cc, at);
 }
 
-function injectTrackButton(cc, value) {
-    move_midi_inject_to_move([0x0B, MidiCC, cc, value]);
+/* Presses a track button on Move's behalf; the release follows from syncMoveTrack, and the
+   echoes of the press are ignored for a while */
+function pressTrackButton(cc, now) {
+    injectCC(cc, MidiCCOn);
+    trackReleaseCC = cc;
+    trackReleaseAt = now + TRACK_PRESS_MS;
+    trackIgnoreUntil = trackReleaseAt + TRACK_IGNORE_MS;
 }
 
 /* Pressing the selected track's button on Move's behalf takes Move from Session mode to
    Note mode on that track (and changes nothing when it is already in Note mode) */
 function enterNoteMode() {
     if (typeof move_midi_inject_to_move !== 'function') return;
-    const cc = MoveRow1 - (autoChannel() - 1);
-    injectTrackButton(cc, 127);
-    trackReleaseCC = cc;
-    trackReleaseAt = Date.now() + TRACK_PRESS_MS;
-    trackIgnoreUntil = trackReleaseAt + TRACK_IGNORE_MS;
+    pressTrackButton(trackButtonCC(autoChannel()), Date.now());
 }
 
 /* Select the target track on Move itself by injecting a track button press, retried
@@ -552,7 +584,7 @@ function syncMoveTrack() {
     const now = Date.now();
     if (trackReleaseCC >= 0) {
         if (now < trackReleaseAt) return;
-        injectTrackButton(trackReleaseCC, 0);
+        injectCC(trackReleaseCC, MidiCCOff);
         trackReleaseCC = -1;
         trackIgnoreUntil = now + TRACK_IGNORE_MS;
         trackSyncAt = now + TRACK_RETRY_MS;
@@ -560,21 +592,17 @@ function syncMoveTrack() {
     }
     if (!trackSyncPending || now < trackSyncAt) return;
 
-    const target = targetTrack();
+    /* forcedTrack: the track just picked with its button, 0 = none */
     const track = selectedMoveTrack();
     const known = track >= 0;
-    if (target === 0 || (known && track + 1 === target) ||
+    if (forcedTrack === 0 || (known && track + 1 === forcedTrack) ||
         trackSyncTries >= (known ? TRACK_MAX_TRIES : 1)) {
         trackSyncPending = false;
         forcedTrack = 0;
         return;
     }
     trackSyncTries++;
-    const cc = MoveRow1 - (target - 1);
-    injectTrackButton(cc, 127);
-    trackReleaseCC = cc;
-    trackReleaseAt = now + TRACK_PRESS_MS;
-    trackIgnoreUntil = now + TRACK_PRESS_MS + TRACK_IGNORE_MS;
+    pressTrackButton(trackButtonCC(forcedTrack), now);
 }
 
 /* Send a channel message on every channel in chs */
@@ -658,7 +686,7 @@ function sendChannelPressure(value) {
     if (mask === 0 || (value === channelSent && mask === channelSentMask)) return;
     const cc = pressureMode === AT_CC ? pressureCC : null;
     /* Channels that lost their last held note get a pressure reset */
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < CHANNEL_COUNT; i++) {
         if ((channelSentMask & ~mask) & (1 << i)) sendChannelLevel(i, channelSentCC, 0);
         if (mask & (1 << i)) sendChannelLevel(i, cc, value);
     }
@@ -670,7 +698,7 @@ function sendChannelPressure(value) {
 /* Zero the channel-wide pressure on the channels (and CC) it was last sent on */
 function resetChannelPressure() {
     if (channelSent !== 0) {
-        for (let i = 0; i < 16; i++) {
+        for (let i = 0; i < CHANNEL_COUNT; i++) {
             if (channelSentMask & (1 << i)) sendChannelLevel(i, channelSentCC, 0);
         }
     }
@@ -735,7 +763,7 @@ function snapshotPreset() {
 function sanitizePreset(raw) {
     const p = defaultPreset();
     if (!raw || typeof raw !== 'object') return p;
-    if (Number.isInteger(raw.navChannel)) p.navChannel = clamp(raw.navChannel, 0, 16);
+    if (Number.isInteger(raw.navChannel)) p.navChannel = clamp(raw.navChannel, 0, CHANNEL_COUNT);
     if (Number.isInteger(raw.channelMask)) p.channelMask = raw.channelMask & 0xFFFF;
     p.autoMode = raw.autoMode === false && p.channelMask !== 0 ? false : true;
     if (p.autoMode) {
@@ -745,22 +773,22 @@ function sanitizePreset(raw) {
         p.navChannel = 32 - Math.clz32(p.channelMask & -p.channelMask);   /* lowest active channel */
     }
     if (Number.isInteger(raw.fromNote)) p.fromNote = clamp(raw.fromNote, FROM_MIN, FROM_MAX);
-    if (Number.isInteger(raw.program)) p.program = clamp(raw.program, 0, 127);
+    if (Number.isInteger(raw.program)) p.program = clamp(raw.program, 0, MIDI_MAX);
     if (Number.isInteger(raw.output)) p.output = clamp(raw.output, 0, OUT_NAMES.length - 1);
-    if (Number.isInteger(raw.pressureCC)) p.pressureCC = clamp(raw.pressureCC, 1, PRESSURE_CC_MAX);
+    if (Number.isInteger(raw.pressureCC)) p.pressureCC = clamp(raw.pressureCC, 1, MIDI_MAX);
     if (Number.isInteger(raw.pressureMode) && raw.pressureMode >= 0 && raw.pressureMode < AT_NAMES.length) {
         p.pressureMode = raw.pressureMode;
     }
     for (let i = 0; i < KNOB_TOTAL; i++) {
         if (Array.isArray(raw.knobCC) && Number.isInteger(raw.knobCC[i])) {
-            p.knobCC[i] = clamp(raw.knobCC[i], 0, 127);
+            p.knobCC[i] = clamp(raw.knobCC[i], 0, MIDI_MAX);
         }
         if (Array.isArray(raw.knobValue) && Number.isInteger(raw.knobValue[i])) {
-            p.knobValue[i] = clamp(raw.knobValue[i], 0, 127);
+            p.knobValue[i] = clamp(raw.knobValue[i], 0, MIDI_MAX);
         }
         if (Array.isArray(raw.knobName)) p.knobName[i] = cleanKnobName(raw.knobName[i]);
         if (Array.isArray(raw.knobChannel) && Number.isInteger(raw.knobChannel[i])) {
-            p.knobChannel[i] = clamp(raw.knobChannel[i], 0, 16);
+            p.knobChannel[i] = clamp(raw.knobChannel[i], 0, CHANNEL_COUNT);
         }
     }
     return p;
@@ -834,10 +862,14 @@ function askResetKnob() {
         'Click the jog again to confirm, Back to cancel');
 }
 
-function cancelResetPreset() {
-    if (!resetPending) return false;
+function clearResetQuestion() {
     resetPending = false;
     resetKnobSlot = -1;
+}
+
+function cancelResetPreset() {
+    if (!resetPending) return false;
+    clearResetQuestion();
     announce('Reset cancelled');
     return true;
 }
@@ -885,8 +917,7 @@ function closeTools() {
 /* Closes the Tools screen together with a reset question that came from it */
 function dismissTools() {
     closeTools();
-    resetPending = false;
-    resetKnobSlot = -1;
+    clearResetQuestion();
 }
 
 function activateTool() {
@@ -916,8 +947,7 @@ function activateTool() {
 /* Name, channel, CC and value of one knob back to the defaults; nothing is sent */
 function resetKnob() {
     const slot = resetKnobSlot;
-    resetPending = false;
-    resetKnobSlot = -1;
+    clearResetQuestion();
     knobName[slot] = '';
     knobChannel[slot] = 0;
     knobCC[slot] = DEFAULT_KNOB_CC[slot];
@@ -928,22 +958,27 @@ function resetKnob() {
         lastKnob = knob;
         holdKnobScreen();
     }
-    announce(`Knob ${knob + 1}, bank ${KNOB_BANK_SPOKEN[Math.floor(slot / KNOB_COUNT)]}, reset to defaults`);
+    announce(`Knob ${knob + 1}, bank ${KNOB_BANK_SPOKEN[bankOfSlot(slot)]}, reset to defaults`);
 }
 
 /* Active preset back to the defaults: name, channel, From, Prg, Out, AT and knob CC numbers */
 function resetPreset() {
-    resetPending = false;
-    resetKnobSlot = -1;
+    clearResetQuestion();
     releaseAll();
     presetNames[preset] = '';
-    applyPreset(defaultPreset());
+    loadPresetState(defaultPreset());
+    announce(`Set ${preset} reset to defaults. Channel: ${channelSpeech()}. From ${noteName(fromNote)}. ` +
+        `Output: ${OUT_SPOKEN[output]}`);
+}
+
+/* Makes p the live settings. The knob screen closes and the bank returns to L; held pads are
+   released by the callers first, as the held notes belong to the old settings */
+function loadPresetState(p) {
+    applyPreset(p);
     clearPressure();
     closeKnobScreen();
     knobBank = 0;
     scheduleSave();
-    announce(`Set ${preset} reset to defaults. Channel: ${channelSpeech()}. From ${noteName(fromNote)}. ` +
-        `Output: ${OUT_SPOKEN[output]}`);
 }
 
 /* Stores the current settings in the active preset, loads another one and activates it.
@@ -953,11 +988,7 @@ function switchPreset(next) {
     releaseAll();
     presets[preset] = snapshotPreset();
     preset = next;
-    applyPreset(presets[preset]);
-    clearPressure();
-    closeKnobScreen();
-    knobBank = 0;
-    scheduleSave();
+    loadPresetState(presets[preset]);
     announce(`Preset ${presetSpeech()}. Channel: ${channelSpeech()}. From ${noteName(fromNote)}. ` +
         `Output: ${OUT_SPOKEN[output]}`);
 }
@@ -1010,6 +1041,10 @@ function scheduleSave() {
 /* Index into knobCC / knobValue of a physical knob (0-7) in the active bank */
 function knobSlot(knob) {
     return knobBank * KNOB_COUNT + knob;
+}
+
+function bankOfSlot(slot) {
+    return Math.floor(slot / KNOB_COUNT);
 }
 
 function closeKnobScreen() {
@@ -1085,7 +1120,7 @@ function handleKnob(knob, value) {
     const step = knobStep(value);
     if (step === 0) return;
     const slot = knobSlot(knob);
-    setKnobValue(slot, clamp(knobValue[slot] + step, 0, 127));
+    setKnobValue(slot, clamp(knobValue[slot] + step, 0, MIDI_MAX));
     showKnobInfo(knob);
 }
 
@@ -1154,8 +1189,7 @@ function beginHandOver(withKnobs) {
 }
 
 function injectKnobTouch(knob, on) {
-    move_midi_inject_to_move(on ? [0x09, MidiNoteOn, KNOB_TOUCH_FIRST + knob, 127]
-        : [0x08, MidiNoteOff, KNOB_TOUCH_FIRST + knob, 0]);
+    injectNote(KNOB_TOUCH_FIRST + knob, on);
 }
 
 /* LEDs Move may have left lit that mean nothing to the module: the rings under the knobs (Move
@@ -1176,10 +1210,17 @@ function pollKnobLeds() {
     if (!knobLedClearsLeft || Date.now() < knobLedClearAt) return;
     staleLeds = [];
     for (let k = 0; k < KNOB_COUNT; k++) staleLeds.push(KNOB_CC_FIRST + k);
-    if (staleIcons) for (let i = 0; i < 16; i++) staleLeds.push(FIRST_STEP + i);
+    if (staleIcons) for (let i = 0; i < STEP_COUNT; i++) staleLeds.push(FIRST_STEP + i);
     staleCursor = 0;
     knobLedClearsLeft--;
     knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+}
+
+/* Back to the module's own screen after Move had it; Move may have lit the rings under the knobs */
+function returnToModuleScreen() {
+    closeKnobScreen();
+    lastDraw = 0;
+    startStaleClear(false);
 }
 
 function endNative() {
@@ -1192,9 +1233,7 @@ function endNative() {
     }
     releaseForwarded();
     if (typeof shadow_corun_state === 'function' && shadow_corun_state()) shadow_corun_end();
-    closeKnobScreen();
-    lastDraw = 0;
-    startStaleClear(false);
+    returnToModuleScreen();
     nativeKnobs = false;
 }
 
@@ -1265,11 +1304,11 @@ function knobJogTurn(delta) {
         return;
     }
     if (knobSel === KR_CH) {
-        knobChannel[slot] = clamp(knobChannel[slot] + delta, 0, 16);
+        knobChannel[slot] = clamp(knobChannel[slot] + delta, 0, CHANNEL_COUNT);
     } else if (knobSel === KR_CC) {
-        setKnobCC(slot, clamp(knobCC[slot] + delta, 0, 127));
+        setKnobCC(slot, clamp(knobCC[slot] + delta, 0, MIDI_MAX));
     } else if (knobSel === KR_VALUE) {
-        setKnobValue(slot, clamp(knobValue[slot] + delta, 0, 127));
+        setKnobValue(slot, clamp(knobValue[slot] + delta, 0, MIDI_MAX));
     }
     if (knobSel !== KR_VALUE) scheduleSave();   /* values wait for the next save, a Set change or exit */
     announceKnobRow();
@@ -1348,7 +1387,6 @@ const FORWARDED_BUTTONS = new Map([
     [MoveDelete, { name: 'Delete', holdMs: 1500 }]
 ]);
 const forwardedHeld = new Set();
-let shiftInjected = false;       /* Shift is held on Move's side, injected for a forwarded button */
 
 function canForward() {
     return output !== OUT_USB && typeof move_midi_inject_to_move === 'function';
@@ -1358,33 +1396,24 @@ function canForward() {
 function forwardToMove(cc, value) {
     if (value > 0) {
         if (!canForward()) return false;
-        if (shiftHeld && !shiftInjected) {
-            move_midi_inject_to_move([0x0B, MidiCC, MoveShift, 127]);
-            shiftInjected = true;
-        }
+        if (shiftHeld) setMoveShift(true);
         forwardedHeld.add(cc);
     } else if (!forwardedHeld.delete(cc)) {
         return false;
     }
-    move_midi_inject_to_move([0x0B, MidiCC, cc, value]);
-    if (forwardedHeld.size === 0) releaseInjectedShift();
+    injectCC(cc, value);
+    if (forwardedHeld.size === 0) setMoveShift(false);
     return true;
-}
-
-function releaseInjectedShift() {
-    if (!shiftInjected) return;
-    shiftInjected = false;
-    move_midi_inject_to_move([0x0B, MidiCC, MoveShift, 0]);
 }
 
 /* Lets go of every forwarded button still held, e.g. when the hand-over or the module ends */
 function releaseForwarded() {
     if (typeof move_midi_inject_to_move === 'function') {
-        for (const cc of forwardedHeld) move_midi_inject_to_move([0x0B, MidiCC, cc, 0]);
-        releaseInjectedShift();
+        for (const cc of forwardedHeld) injectCC(cc, MidiCCOff);
+        setMoveShift(false);
     }
     forwardedHeld.clear();
-    shiftInjected = false;
+    moveShiftOn = false;
 }
 
 function handleForwardedButton(cc, value) {
@@ -1396,16 +1425,16 @@ function handleForwardedButton(cc, value) {
         dismissTools();
         if (canHandOver()) beginHandOver(false);
         forwardToMove(cc, value);
-        announce(`${shiftInjected ? 'Shift plus ' : ''}${button.name}, Track ${autoChannel()}`);
+        announce(`${moveShiftOn ? 'Shift plus ' : ''}${button.name}, Track ${autoChannel()}`);
     } else if (forwardToMove(cc, value) && nativeActive) {
         nativeUntil = Math.max(nativeUntil, Date.now() + button.holdMs);
     }
 }
 
-/* CC 123 on all 16 channels to the selected output(s), after releasing the held pads */
+/* CC 123 on all channels to the selected output(s), after releasing the held pads */
 function allNotesOff() {
     releaseAll();
-    for (let ch = 0; ch < 16; ch++) sendMidi(MidiCC | ch, ALL_NOTES_OFF_CC, 0);
+    for (let ch = 0; ch < CHANNEL_COUNT; ch++) sendMidi(MidiCC | ch, ALL_NOTES_OFF_CC, 0);
     showNotice(['All notes off']);
     announce('All notes off');
 }
@@ -1423,6 +1452,12 @@ function pressureText() {
     return pressureMode === AT_CC ? `CC${pressureCC}` : AT_NAMES[pressureMode];
 }
 
+function setFromNote(note) {
+    fromNote = clamp(note, FROM_MIN, FROM_MAX);
+    scheduleSave();
+    announceItem(IT_FROM);
+}
+
 /* Jog turn while an item's value is active */
 function adjustSelected(delta) {
     switch (selItem) {
@@ -1430,15 +1465,13 @@ function adjustSelected(delta) {
             switchPreset(clamp(preset + delta, 0, PRESET_COUNT - 1));
             break;
         case IT_CHANNEL:
-            selectSingleChannel(clamp(navChannel + delta, 0, 16));
+            selectSingleChannel(clamp(navChannel + delta, 0, CHANNEL_COUNT));
             break;
         case IT_FROM:
-            fromNote = clamp(fromNote + delta, FROM_MIN, FROM_MAX);
-            scheduleSave();
-            announceItem(IT_FROM);
+            setFromNote(fromNote + delta);
             break;
         case IT_PROGRAM: {
-            const next = clamp(program + delta, 0, 127);
+            const next = clamp(program + delta, 0, MIDI_MAX);
             if (next === program) break;
             program = next;
             sendProgramChange(program);
@@ -1451,7 +1484,7 @@ function adjustSelected(delta) {
             break;
         case IT_AT: {
             const pos = pressurePosition();
-            const next = clamp(pos + delta, 0, AT_CC + PRESSURE_CC_MAX - 1);
+            const next = clamp(pos + delta, 0, AT_CC + MIDI_MAX - 1);
             if (next === pos) break;
             if (next >= AT_CC) setPressure(AT_CC, next - AT_CC + 1);
             else setPressure(next, pressureCC);
@@ -1462,9 +1495,7 @@ function adjustSelected(delta) {
 }
 
 function shiftOctave(octaves) {
-    fromNote = clamp(fromNote + 12 * octaves, FROM_MIN, FROM_MAX);
-    scheduleSave();
-    announceItem(IT_FROM);
+    setFromNote(fromNote + 12 * octaves);
 }
 
 /* Menu (the Note/Session button): a tap opens the Tools screen and closes it again (during the
@@ -1482,14 +1513,15 @@ function handleMenuTap() {
     openTools();
 }
 
-function handleMenuEdge(value) {
+/* Menu press / release: a tap runs onTap on release, a hold is picked up by pollMenuHold */
+function handleMenuEdge(value, onTap) {
     if (value > 0) {
         menuDownAt = Date.now();
         return;
     }
     const downAt = menuDownAt;
     menuDownAt = 0;
-    if (downAt > 0) handleMenuTap();
+    if (downAt > 0) onTap();
 }
 
 function pollMenuHold() {
@@ -1531,15 +1563,16 @@ function moveModeMasks() {
     return { cede: all & ~keep, ledCede: all & ~CORUN_GRP_PADS };
 }
 
+/* Shift on Move's side, injected for a forwarded button or mirrored in the Move mode */
 function setMoveShift(on) {
     if (on === moveShiftOn) return;
     moveShiftOn = on;
-    move_midi_inject_to_move([0x0B, MidiCC, MoveShift, on ? MidiCCOn : MidiCCOff]);
+    injectCC(MoveShift, on ? MidiCCOn : MidiCCOff);
 }
 
 function releaseMoveForwarded() {
     if (typeof move_midi_inject_to_move === 'function') {
-        for (const i of moveStepsDown) move_midi_inject_to_move([0x08, MidiNoteOff, FIRST_STEP + i, 0]);
+        for (const i of moveStepsDown) injectNote(FIRST_STEP + i, false);
         setMoveShift(false);
     }
     moveStepsDown.clear();
@@ -1563,7 +1596,7 @@ function enterMoveMode() {
     releaseAll();
     stepDownAt.fill(0);
     if (trackReleaseCC >= 0) {
-        injectTrackButton(trackReleaseCC, 0);
+        injectCC(trackReleaseCC, MidiCCOff);
         trackReleaseCC = -1;
     }
     trackSyncPending = false;
@@ -1578,7 +1611,7 @@ function enterMoveMode() {
 /* Move's own LEDs are about to take over the steps and the bank buttons: they are cleared first,
    as Move only sends the LEDs whose state changes, so a lit one could stay lit */
 function blankMoveOwnedLeds() {
-    for (let i = 0; i < 16; i++) setLED(FIRST_STEP + i, Black, true);
+    for (let i = 0; i < STEP_COUNT; i++) setLED(FIRST_STEP + i, Black, true);
     setButtonLED(MoveLeft, BANK_LED_OFF, true);
     setButtonLED(MoveRight, BANK_LED_OFF, true);
 }
@@ -1619,13 +1652,9 @@ function leaveMoveMode(quiet) {
     releaseMoveForwarded();
     releaseAll();
     if (coRun && (typeof shadow_corun_state !== 'function' || shadow_corun_state())) shadow_corun_end();
-    closeKnobScreen();
-    lastDraw = 0;
-    startStaleClear(false);
+    returnToModuleScreen();
     invalidateLedCache();
-    lit.fill(-1);
-    stepLit.fill(-1);
-    bankLit.fill(-1);
+    forgetLeds();
     if (!quiet) announce('Move mode off');
 }
 
@@ -1647,9 +1676,9 @@ function handleMoveStep(index, on, velocity) {
             return;
         }
         moveStepsDown.add(index);
-        move_midi_inject_to_move([0x09, MidiNoteOn, note, velocity]);
+        injectNote(note, true, velocity);
     } else if (moveStepsDown.delete(index)) {
-        move_midi_inject_to_move([0x08, MidiNoteOff, note, 0]);
+        injectNote(note, false);
     }
 }
 
@@ -1657,8 +1686,8 @@ function handleMoveStep(index, on, velocity) {
 function handleMoveModeInput(data, type) {
     if (type === MidiNoteOn || type === MidiNoteOff) {
         const note = data[1];
-        if (note >= FIRST_PAD && note < FIRST_PAD + 32) return false;
-        if (note >= FIRST_STEP && note < FIRST_STEP + 16) {
+        if (note >= FIRST_PAD && note < FIRST_PAD + PAD_COUNT) return false;
+        if (note >= FIRST_STEP && note < FIRST_STEP + STEP_COUNT) {
             handleMoveStep(note - FIRST_STEP, type === MidiNoteOn && data[2] > 0, data[2]);
         }
         return true;
@@ -1671,13 +1700,7 @@ function handleMoveModeInput(data, type) {
     } else if (cc === MoveMenu) {
         /* A hold leaves the mode (pollMenuHold); a tap, on release, ends the module and presses
            Menu on Move's behalf, so the user can go on to Session mode */
-        if (data[2] > 0) {
-            menuDownAt = Date.now();
-        } else {
-            const downAt = menuDownAt;
-            menuDownAt = 0;
-            if (downAt > 0) exitModule({ cc: MoveMenu });
-        }
+        handleMenuEdge(data[2], () => exitModule({ cc: MoveMenu }));
     } else if (cc === MOVE_SAMPLE_CC) {
         if (data[2] > 0) exitModule({ cc });
     } else {
@@ -1715,7 +1738,7 @@ function handleCC(cc, value) {
 
     /* Menu: a tap on release (Tools), a hold starts the Move mode (pollMenuHold) */
     if (cc === MoveMenu) {
-        handleMenuEdge(value);
+        handleMenuEdge(value, handleMenuTap);
         return;
     }
 
@@ -1829,7 +1852,7 @@ function handleCC(cc, value) {
     else if (cc === MoveDown) shiftOctave(-1);
     else if (cc === MoveRight) setKnobBank(1);
     else if (cc === MoveLeft) setKnobBank(0);
-    else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(MoveRow1 - cc + 1);
+    else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(trackOfButton(cc));
 }
 
 globalThis.onMidiMessageInternal = function (data) {
@@ -1857,7 +1880,7 @@ globalThis.onMidiMessageInternal = function (data) {
 
     if (type === AT_POLY_STATUS) {
         const padIndex = data[1] - FIRST_PAD;
-        if (padIndex >= 0 && padIndex < 32) handlePressure(padIndex, data[2]);
+        if (padIndex >= 0 && padIndex < PAD_COUNT) handlePressure(padIndex, data[2]);
         return;
     }
 
@@ -1872,11 +1895,11 @@ globalThis.onMidiMessageInternal = function (data) {
 
     if (type === MidiNoteOn || type === MidiNoteOff) {
         const padIndex = data[1] - FIRST_PAD;
-        if (padIndex >= 0 && padIndex < 32) {
+        if (padIndex >= 0 && padIndex < PAD_COUNT) {
             handlePad(type, padIndex, data[2]);
             boostFrames = BOOST_FRAMES;
         }
-        else if (data[1] >= FIRST_STEP && data[1] < FIRST_STEP + 16) {
+        else if (data[1] >= FIRST_STEP && data[1] < FIRST_STEP + STEP_COUNT) {
             handleStep(data[1] - FIRST_STEP, type === MidiNoteOn && data[2] > 0);
         }
     } else if (type === MidiCC) {
@@ -1932,7 +1955,7 @@ function updateLeds() {
                 budget--;
             }
         }
-        for (let i = 0; i < 16 && budget > 0; i++) {
+        for (let i = 0; i < STEP_COUNT && budget > 0; i++) {
             if (stepLit[i] !== stepColor(active, i, now)) {
                 paintStep(i, active, now);
                 budget--;
@@ -1944,7 +1967,7 @@ function updateLeds() {
         }
     }
 
-    for (let i = 0; i < 32 && budget > 0; i++) {
+    for (let i = 0; i < PAD_COUNT && budget > 0; i++) {
         const color = padColor(i);
         if (lit[i] !== color) {
             setLED(FIRST_PAD + i, color, true);
@@ -1959,7 +1982,7 @@ function updateLeds() {
         const color = padColor(refreshCursor);
         setLED(FIRST_PAD + refreshCursor, color, true);
         lit[refreshCursor] = color;
-        refreshCursor = (refreshCursor + 1) % 32;
+        refreshCursor = (refreshCursor + 1) % PAD_COUNT;
     }
 
     if (moveMode) return;
@@ -1967,8 +1990,8 @@ function updateLeds() {
     /* Step and bank LEDs are re-sent too: Move paints its own steps (the playhead, the sequence)
        and the cache can't see that */
     for (let n = 0; n < AUX_REFRESH_PER_FRAME; n++) {
-        if (auxCursor < 16) paintStep(auxCursor, active, now);
-        else paintBank(auxCursor - 16);
+        if (auxCursor < STEP_COUNT) paintStep(auxCursor, active, now);
+        else paintBank(auxCursor - STEP_COUNT);
         auxCursor = (auxCursor + 1) % AUX_LED_COUNT;
     }
 }
@@ -2059,7 +2082,7 @@ function drawHelp() {
 
 function drawResetConfirm() {
     if (resetKnobSlot >= 0) {
-        const bank = Math.floor(resetKnobSlot / KNOB_COUNT);
+        const bank = bankOfSlot(resetKnobSlot);
         print(2, 0, `Reset Knob ${resetKnobSlot % KNOB_COUNT + 1} ${KNOB_BANK_SPOKEN[bank]}?`, 1);
         print(2, 14, 'Name, Ch, CC, value', 1);
     } else {
@@ -2140,14 +2163,11 @@ globalThis.init = function () {
     trackIgnoreUntil = 0;
     noticeUntil = 0;
     forwardedHeld.clear();
-    shiftInjected = false;
-    lit.fill(-1);
     held.fill(null);
+    forgetLeds();
     clearPressure();
     channelSent = 0;
     channelSentMask = 0;
-    stepLit.fill(-1);
-    bankLit.fill(-1);
     staleLeds = [];
     staleCursor = 0;
     exiting = false;
@@ -2159,8 +2179,7 @@ globalThis.init = function () {
     editing = false;
     helpOpen = false;
     helpTop = 0;
-    resetPending = false;
-    resetKnobSlot = -1;
+    clearResetQuestion();
     toolsOpen = false;
     toolsKnob = -1;
     knobTouched.fill(false);
@@ -2188,9 +2207,7 @@ globalThis.init = function () {
 
 globalThis.onResume = function () {
     invalidateLedCache();
-    lit.fill(-1);
-    stepLit.fill(-1);
-    bankLit.fill(-1);
+    forgetLeds();
 };
 
 /* Runs from the Back handler and again from onUnload: the second run must not
@@ -2209,14 +2226,12 @@ function shutdown() {
     if (!exiting) {
         /* Schwung ends the module itself (no Move repaint follows): the pads are cleared and
            Schwung puts Move's own LEDs back, as it does for modules without skip_led_clear */
-        for (let i = 0; i < 32; i++) setLED(FIRST_PAD + i, Black, true);
+        for (let i = 0; i < PAD_COUNT; i++) setLED(FIRST_PAD + i, Black, true);
         if (typeof shadow_set_skip_led_clear === 'function') shadow_set_skip_led_clear(0);
     }
-    lit.fill(-1);
-    stepLit.fill(-1);
-    bankLit.fill(-1);
+    forgetLeds();
     if (trackReleaseCC >= 0) {
-        if (typeof move_midi_inject_to_move === 'function') injectTrackButton(trackReleaseCC, 0);
+        if (typeof move_midi_inject_to_move === 'function') injectCC(trackReleaseCC, MidiCCOff);
         trackReleaseCC = -1;
     }
     if (saveAt || knobValuesDirty) saveSettings();
