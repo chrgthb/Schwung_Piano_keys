@@ -135,12 +135,6 @@ const FROM_MAX = 96;
 const LEDS_PER_FRAME = 16;
 /* The host ticks at 500 Hz (every 2 ms); the LEDs are updated once per LED_INTERVAL_MS */
 const LED_INTERVAL_MS = 8;
-/* Move's firmware can overwrite pad LEDs when it plays the injected notes, so
-   pad LEDs are re-sent continuously: slowly at rest, faster right after a pad event
-   (per LED frame: 2 pads = the whole grid in ~130 ms; 16 pads for BOOST_FRAMES frames) */
-const REFRESH_IDLE = 2;
-const REFRESH_BOOST = 16;
-const BOOST_FRAMES = 20;
 /* Move's "Auto" MIDI-in channel plays whichever track is selected on Move, whatever the
    channel number. The module owns the track buttons, so it presses them on Move's behalf */
 const TRACK_PRESS_MS = 40;
@@ -152,9 +146,6 @@ const AUTO_POLL_MS = 30;         /* how often Move's selected track is re-read *
 const DRAW_INTERVAL_MS = 64;     /* display redraw rate cap (~16 Hz, the rate the host pushes the screen) */
 const RIGHT_COL_X = 64;          /* left edge of the Ch and Prg items: screen center */
 const ITEM_GAP = 3;              /* pixels between an item's label and value */
-/* LEDs re-sent round-robin in case Move overwrites them: 16 steps + the Left / Right buttons */
-const AUX_LED_COUNT = 18;
-const AUX_REFRESH_PER_FRAME = 2;
 /* The Left / Right buttons have white LEDs (brightness 0-127): lit = the knob bank is active */
 const BANK_LED_ON = 124;
 const BANK_LED_OFF = Black;
@@ -308,8 +299,6 @@ let moveShiftOn = false;         /* Shift is held on Move's side (injected for a
 const moveStepsDown = new Set(); /* steps forwarded to Move and not yet released */
 let saveAt = 0;
 let lastSavedText = '';          /* what the settings file holds; an identical save is skipped */
-let refreshCursor = 0;
-let auxCursor = 0;
 const midiInFlashUntil = new Array(CHANNEL_COUNT).fill(0);   /* channel 0-15 -> end of its step LED flash */
 const stepDownAt = new Array(STEP_COUNT).fill(0);         /* step 0-15 -> time it was pressed; 0 = not held, STEP_DONE = hold done */
 const trackDownAt = new Array(4).fill(0);   /* track 0-3 -> time its button was pressed; 0 = not held, STEP_DONE = hold done */
@@ -323,7 +312,6 @@ let trackIgnoreUntil = 0;
 let trackEchoUntil = 0;
 let trackEchoPending = false;    /* the echo of our injected release is still expected */
 let trackEchoesSeen = false;     /* Move's input shows our injected track presses back */
-let boostFrames = 0;
 let lastLedFrame = 0;
 
 const pressure = new Array(PAD_COUNT).fill(0);   /* pad index -> latest pressure */
@@ -2032,7 +2020,6 @@ globalThis.onMidiMessageInternal = function (data) {
         const padIndex = data[1] - FIRST_PAD;
         if (padIndex >= 0 && padIndex < PAD_COUNT) {
             handlePad(type, padIndex, data[2]);
-            boostFrames = BOOST_FRAMES;
         }
         else if (data[1] >= FIRST_STEP && data[1] < FIRST_STEP + STEP_COUNT) {
             handleStep(data[1] - FIRST_STEP, type === MidiNoteOn && data[2] > 0);
@@ -2073,7 +2060,7 @@ function paintBank(bank) {
 }
 
 /* One LED frame. Without Schwung's LED queue (skip_led_clear) every write goes straight into the
-   ~64 packet MIDI buffer, so a frame is kept to LEDS_PER_FRAME changes plus the refresh writes.
+   ~64 packet MIDI buffer, so a frame is kept to LEDS_PER_FRAME changes.
    The track buttons, Play / Record and the rest are Move's: the module never writes them */
 function updateLeds() {
     const now = Date.now();
@@ -2109,25 +2096,6 @@ function updateLeds() {
             lit[i] = color;
             budget--;
         }
-    }
-
-    const refreshCount = boostFrames > 0 ? REFRESH_BOOST : REFRESH_IDLE;
-    if (boostFrames > 0) boostFrames--;
-    for (let n = 0; n < refreshCount; n++) {
-        const color = padColor(refreshCursor);
-        setLED(FIRST_PAD + refreshCursor, color, true);
-        lit[refreshCursor] = color;
-        refreshCursor = (refreshCursor + 1) % PAD_COUNT;
-    }
-
-    if (moveMode) return;
-
-    /* Step and bank LEDs are re-sent too: Move paints its own steps (the playhead, the sequence)
-       and the cache can't see that */
-    for (let n = 0; n < AUX_REFRESH_PER_FRAME; n++) {
-        if (auxCursor < STEP_COUNT) paintStep(auxCursor, active, now);
-        else paintBank(auxCursor - STEP_COUNT);
-        auxCursor = (auxCursor + 1) % AUX_LED_COUNT;
     }
 }
 
@@ -2290,7 +2258,6 @@ globalThis.init = function () {
     moveInfoAt = 0;
     moveInfoCache = null;
     lastDraw = 0;
-    auxCursor = 0;
     midiInFlashUntil.fill(0);
     trackSyncPending = false;
     forcedTrack = 0;
