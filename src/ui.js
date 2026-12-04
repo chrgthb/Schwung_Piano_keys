@@ -16,7 +16,8 @@
  * Session mode and enters Note mode on that track.
  *
  * LEDs: module.json has skip_led_clear, so Schwung leaves Move's LEDs alone on start (and starts the
- * module at once); the module itself clears only the knob rings and the step icons and paints the
+ * module at once); the module itself clears only the knob rings (also after every track change, as
+ * Move redraws them then) and the step icons and paints the
  * pads, the steps and the knob bank buttons. The track buttons, Play / Record and everything else
  * stay Move's. To keep Move's repaints (the playhead, played notes) from flickering over the module's
  * pads, steps and Left / Right buttons, the module runs in a Schwung co-run for its whole life that
@@ -28,7 +29,8 @@
  * Controls:
  *   Track buttons 1-4   select that Move track (Move lights them itself; the bottom row of the
  *                       screen shows "Track: N"). With Ch = Auto the channel follows the track;
- *                       with fixed channels they stay as set
+ *                       with fixed channels they stay as set. Holding one for 1 s returns the
+ *                       channel to Auto (the track's channel follows it again)
  *   Left / Right        knob bank L / R (starts on L, back to L on a Set change); the 8 knobs
  *                       send the CCs of the active bank; the button of the active bank is lit.
  *                       The knob screen stays open on a bank change and shows the new bank's values
@@ -145,6 +147,7 @@ const TRACK_PRESS_MS = 40;
 const TRACK_RETRY_MS = 250;
 const TRACK_MAX_TRIES = 4;
 const TRACK_IGNORE_MS = 400;     /* ignore echoes of our own injected track press */
+const TRACK_ECHO_MS = 30;        /* a track button release this soon after our injected release may be its echo */
 const AUTO_POLL_MS = 30;         /* how often Move's selected track is re-read */
 const DRAW_INTERVAL_MS = 64;     /* display redraw rate cap (~16 Hz, the rate the host pushes the screen) */
 const RIGHT_COL_X = 64;          /* left edge of the Ch and Prg items: screen center */
@@ -189,6 +192,7 @@ const KNOB_ROW_SPOKEN = ['Name', 'Channel', 'CC', 'Value'];
 const INFO_HOLD_MS = 1200;
 const STEP_HOLD_MS = 1000;       /* a step button held this long selects only its channel */
 const STEP_DONE = -1;            /* stepDownAt value: the hold was already acted on */
+const TRACK_HOLD_MS = 1000;      /* a track button held this long returns the channel to Auto */
 const SAVE_DELAY_MS = 800;
 const SETTINGS_DIR = '/data/UserData/schwung/piano-keys';
 const SETTINGS_FILE = SETTINGS_DIR + '/settings.json';
@@ -221,6 +225,7 @@ const HELP_LINES = [
     'Up/Down: octave',
     'Left/Right: bank (lit)',
     'Tracks 1-4: track',
+    'Hold track: Ch Auto',
     'Steps 1-16: multi Ch',
     'Menu: tools',
     'Hold Menu: Move mode',
@@ -307,6 +312,7 @@ let refreshCursor = 0;
 let auxCursor = 0;
 const midiInFlashUntil = new Array(CHANNEL_COUNT).fill(0);   /* channel 0-15 -> end of its step LED flash */
 const stepDownAt = new Array(STEP_COUNT).fill(0);         /* step 0-15 -> time it was pressed; 0 = not held, STEP_DONE = hold done */
+const trackDownAt = new Array(4).fill(0);   /* track 0-3 -> time its button was pressed; 0 = not held, STEP_DONE = hold done */
 let trackSyncPending = false;
 let forcedTrack = 0;             /* track 1-4 just picked with its button, not yet selected on Move; 0 = none */
 let trackSyncTries = 0;
@@ -314,6 +320,9 @@ let trackSyncAt = 0;
 let trackReleaseCC = -1;
 let trackReleaseAt = 0;
 let trackIgnoreUntil = 0;
+let trackEchoUntil = 0;
+let trackEchoPending = false;    /* the echo of our injected release is still expected */
+let trackEchoesSeen = false;     /* Move's input shows our injected track presses back */
 let boostFrames = 0;
 let lastLedFrame = 0;
 
@@ -447,6 +456,7 @@ function selectTrack(track) {
     lastAutoChannel = track;
     forcedTrack = typeof move_midi_inject_to_move === 'function' ? track : 0;
     requestTrackSync();
+    if (!nativeActive) startStaleClear(false, TRACK_LED_CLEARS);
     announce(autoMode ? `Track ${track}, channel ${track}` : `Track ${track}`);
 }
 
@@ -485,6 +495,12 @@ function pollStepHold() {
         if (stepDownAt[i] > 0 && now - stepDownAt[i] >= STEP_HOLD_MS) {
             stepDownAt[i] = STEP_DONE;
             selectSingleChannel(i + 1);
+        }
+    }
+    for (let i = 0; i < trackDownAt.length; i++) {
+        if (trackDownAt[i] > 0 && now - trackDownAt[i] >= TRACK_HOLD_MS) {
+            trackDownAt[i] = STEP_DONE;
+            if (!autoMode) selectSingleChannel(0);
         }
     }
 }
@@ -589,6 +605,8 @@ function syncMoveTrack() {
         if (now < trackReleaseAt) return;
         injectCC(trackReleaseCC, MidiCCOff);
         trackReleaseCC = -1;
+        trackEchoUntil = now + TRACK_ECHO_MS;
+        trackEchoPending = trackEchoesSeen;
         trackIgnoreUntil = now + TRACK_IGNORE_MS;
         trackSyncAt = now + TRACK_RETRY_MS;
         return;
@@ -1153,7 +1171,9 @@ function handleKnobTouch(knob, touched) {
    Shift + touch opens the module's knob screen */
 const NATIVE_HOLD_MS = 2000;
 const KNOB_LED_CLEARS = 3;       /* Move may still repaint the rings right after the hand-back */
+const TRACK_LED_CLEARS = 6;      /* ... and after a track change */
 const KNOB_LED_CLEAR_MS = 100;
+let ledTrack = -1;               /* track (0-3) the rings were last cleared for; -1 = none yet */
 let knobLedClearsLeft = 0;
 let knobLedClearAt = 0;
 const nativeTouched = new Array(KNOB_COUNT).fill(false);
@@ -1214,10 +1234,19 @@ let staleIcons = false;          /* the step icons are cleared too */
 let staleLeds = [];              /* button CCs still to clear */
 let staleCursor = 0;
 
-function startStaleClear(icons) {
-    staleIcons = icons;
-    knobLedClearsLeft = KNOB_LED_CLEARS;
+function startStaleClear(icons, clears = KNOB_LED_CLEARS) {
+    staleIcons = icons || (staleIcons && knobLedClearsLeft > 0);
+    knobLedClearsLeft = Math.max(knobLedClearsLeft, clears);
     knobLedClearAt = 0;
+}
+
+/* Move redraws the rings under the knobs when the track changes: they are cleared again after
+   each track change, a little longer than after a hand-back as the redraw comes later */
+function pollTrackLeds() {
+    const track = selectedMoveTrack();
+    if (track < 0 || track === ledTrack) return;
+    ledTrack = track;
+    if (!moveMode && !nativeActive) startStaleClear(false, TRACK_LED_CLEARS);
 }
 
 function pollKnobLeds() {
@@ -1676,6 +1705,7 @@ function enterMoveMode() {
     closeKnobScreen();
     releaseAll();
     stepDownAt.fill(0);
+    trackDownAt.fill(0);
     if (trackReleaseCC >= 0) {
         injectCC(trackReleaseCC, MidiCCOff);
         trackReleaseCC = -1;
@@ -1893,6 +1923,17 @@ function handleCC(cc, value) {
         return;
     }
 
+    /* A track button release ends its hold, but our own injected press may come back as an echo
+       (learned from the echo of the press), and its release must not end a real hold: one release
+       inside the echo window is taken for the echo, the other one is the real one */
+    if (cc >= MoveRow4 && cc <= MoveRow1) {
+        if (value > 0 && trackReleaseCC === cc) trackEchoesSeen = true;
+        if (value === 0) {
+            if (trackEchoPending && Date.now() < trackEchoUntil) trackEchoPending = false;
+            else trackDownAt[trackOfButton(cc) - 1] = 0;
+        }
+    }
+
     if (cc >= MoveRow4 && cc <= MoveRow1 && Date.now() < trackIgnoreUntil) return;
 
     if (FORWARDED_BUTTONS.has(cc)) {
@@ -1942,7 +1983,10 @@ function handleCC(cc, value) {
     else if (cc === MoveDown) shiftOctave(-1);
     else if (cc === MoveRight) setKnobBank(1);
     else if (cc === MoveLeft) setKnobBank(0);
-    else if (cc >= MoveRow4 && cc <= MoveRow1) selectTrack(trackOfButton(cc));
+    else if (cc >= MoveRow4 && cc <= MoveRow1) {
+        trackDownAt[trackOfButton(cc) - 1] = Date.now();
+        selectTrack(trackOfButton(cc));
+    }
 }
 
 globalThis.onMidiMessageInternal = function (data) {
@@ -1952,6 +1996,7 @@ globalThis.onMidiMessageInternal = function (data) {
     /* The name keyboard takes every input; only Shift is still tracked */
     if (isTextEntryActive()) {
         stepDownAt.fill(0);          /* the release would not arrive */
+        trackDownAt.fill(0);
         if (type === MidiCC && data[1] === MoveShift) shiftHeld = data[2] > 0;
         else handleTextEntryMidi(data);
         return;
@@ -2251,6 +2296,11 @@ globalThis.init = function () {
     forcedTrack = 0;
     trackReleaseCC = -1;
     trackIgnoreUntil = 0;
+    trackEchoUntil = 0;
+    trackEchoPending = false;
+    trackEchoesSeen = false;
+    ledTrack = -1;
+    trackDownAt.fill(0);
     noticeUntil = 0;
     forwardedHeld.clear();
     held.fill(null);
@@ -2361,6 +2411,7 @@ globalThis.tick = function () {
     pollBaseCoRun();
     pollMenuHold();
     pollOverlay();
+    pollTrackLeds();
     pollKnobLeds();
     if (shiftHeld && knobScreenActive()) holdKnobScreen();   /* the knob screen stays while Shift is held */
     if (!nativeActive && (!moveMode || moveModeStartAt)) drawUI();
