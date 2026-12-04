@@ -2,7 +2,7 @@
     "id": "piano-keys",
     "name": "Piano Keys",
     "abbrev": "PIANO",
-    "version": "0.9.2",
+    "version": "0.9.3",
     "description": "Pads as a piano keyboard: white keys on rows 1 and 3, black keys on rows 2 and 4",
     "author": "chrgthb",
     "ui": "ui.js",
@@ -11,6 +11,7 @@
     "capabilities": {
         "midi_out": true,
         "aftertouch": true,
+        "skip_led_clear": true,
         "button_passthrough": [85, 86]
     }
 }

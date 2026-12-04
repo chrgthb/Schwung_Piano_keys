@@ -15,12 +15,20 @@
  * On start the selected track's button is pressed on Move's behalf, so Move leaves
  * Session mode and enters Note mode on that track.
  *
+ * LEDs: module.json has skip_led_clear, so Schwung leaves Move's LEDs alone on start (and starts the
+ * module at once); the module itself clears only the knob rings and the step icons and paints the
+ * pads, the steps and the knob bank buttons. The track buttons, Play / Record and everything else
+ * stay Move's (Move's LED sysex is not suppressed). On exit the pads are not cleared: Move is put
+ * into Session mode and back into Note mode on the selected track (Menu, then the track button, on
+ * Move's behalf), which makes it repaint its pads and steps.
+ *
  * Controls:
- *   Track buttons 1-4   select that Move track (its LED is green). With Ch = Auto the channel
- *                       follows the track; with fixed channels they stay as set
+ *   Track buttons 1-4   select that Move track (Move lights them itself; the bottom row of the
+ *                       screen shows "Track: N"). With Ch = Auto the channel follows the track;
+ *                       with fixed channels they stay as set
  *   Left / Right        knob bank L / R (starts on L, back to L on a Set change); the 8 knobs
- *                       send the CCs of the active bank, shown as "CC bank: Left / Right". The
- *                       knob screen stays open on a bank change and shows the new bank's values
+ *                       send the CCs of the active bank; the button of the active bank is lit.
+ *                       The knob screen stays open on a bank change and shows the new bank's values
  *   Step buttons 1-16   toggle channels 1-16 on/off on release (switching the only active channel
  *                       off goes back to Auto); holding one for 1 s at once leaves only
  *                       that channel on (also from Auto); every active channel gets
@@ -51,12 +59,11 @@
  *                       Back does and presses Menu on Move's behalf (Session mode). Shift + Step 1 / 9 /
  *                       13 and Sample do the same with their own button. The module's screen shows
  *                       "Move mode on / Hold Menu: back / Tap Menu: Session" for 2 s first; once Move
- *                       has the screen, the Session / Note switch and the four track presses make Move
- *                       repaint its track and step LEDs, as on exit. Needs
+ *                       has the screen, the Session / Note switch and a press of the selected track's
+ *                       button make Move repaint its pad and step LEDs, as on exit. Needs
  *                       Out = Move or Move+USB and a Schwung with shadow_corun_set_led_cede_mask
  *   Back                exit the module (in the Move mode Back belongs to Move)
- *   Play / Record       passed through to Move (module.json button_passthrough 85, 86); their LEDs
- *                       follow the transport state tracked by the module
+ *   Play / Record       passed through to Move (module.json button_passthrough 85, 86), LEDs included
  *   Capture / Undo /    sent to Move only (not to USB), whatever the Ch setting, to the track selected
  *   Mute / Delete (X)   on Move, with Shift too (Shift is injected around the button, so Move's own
  *                       Shift variants work). The screen goes to Move (co-run) while the button is held
@@ -89,8 +96,8 @@ import {
     MidiNoteOn, MidiNoteOff, MidiCC, MidiPC, MidiPolyAftertouch, MidiChAftertouch, MidiCCOn, MidiCCOff,
     MoveShift, MoveMenu, MoveBack, MoveCapture, MoveUndo, MoveMute, MoveDelete, MoveKnob1, MoveKnob1Touch, MoveStep1,
     MoveMainKnob, MoveMainButton, MoveUp, MoveDown, MoveLeft, MoveRight,
-    MoveRow1, MoveRow4, MovePlay, MoveRec,
-    MovePads, White, DarkGrey3, Black, Green, Red, LightMagenta, DarkMutedTeal
+    MoveRow1, MoveRow4,
+    MovePads, White, Black, Green, LightMagenta, DarkMutedTeal
 } from '/data/UserData/schwung/shared/constants.mjs';
 
 import {
@@ -135,7 +142,12 @@ const AUTO_POLL_MS = 30;         /* how often Move's selected track is re-read *
 const DRAW_INTERVAL_MS = 64;     /* display redraw rate cap (~16 Hz, the rate the host pushes the screen) */
 const RIGHT_COL_X = 64;          /* left edge of the Ch and Prg items: screen center */
 const ITEM_GAP = 3;              /* pixels between an item's label and value */
-const AUX_LED_COUNT = 20;        /* 16 step LEDs + 4 track button LEDs */
+/* LEDs re-sent round-robin in case Move overwrites them: 16 steps + the Left / Right buttons */
+const AUX_LED_COUNT = 18;
+const AUX_REFRESH_PER_FRAME = 2;
+/* The Left / Right buttons have white LEDs (brightness 0-127): lit = the knob bank is active */
+const BANK_LED_ON = 124;
+const BANK_LED_OFF = Black;
 
 /* Semitone offsets within one octave's pair of rows; null = unused pad */
 const WHITE_OFFSETS = [0, 2, 4, 5, 7, 9, 11, 12];
@@ -200,7 +212,7 @@ const NAV_ORDER = [IT_HELP, IT_PRESET, IT_CHANNEL, IT_FROM, IT_PROGRAM, IT_OUT, 
 /* Buttons whose function cannot be changed on the jog-selectable main screen */
 const HELP_LINES = [
     'Up/Down: octave',
-    'Left/Right: knob bank',
+    'Left/Right: bank (lit)',
     'Tracks 1-4: track',
     'Steps 1-16: multi Ch',
     'Menu: tools',
@@ -263,9 +275,8 @@ let knobEditing = false;         /* jog changes the highlighted row instead of m
 let infoUntil = 0;               /* the knob screen stays until then after the last touch or jog action */
 let exiting = false;
 let exitAt = 0;
-const EXIT_SETTLE_MS = 300;      /* wait after the last track press so Move's repaint reaches the hardware */
-const EXIT_TRACK_STEP_MS = 100;  /* spacing of the track button presses sent on exit */
-const SESSION_SETTLE_MS = 250;   /* wait after switching Move to Session mode before the track presses */
+const EXIT_SETTLE_MS = 300;      /* wait after the track press so Move's repaint reaches the hardware */
+const SESSION_SETTLE_MS = 250;   /* wait after switching Move to Session mode before the track press */
 let exitSteps = [];              /* pending injected USB-MIDI packets {at, pkt} */
 let repaintSteps = [];           /* the same for the repaint when the Move mode starts */
 
@@ -311,57 +322,7 @@ let pressureDirty = false;
 const held = new Array(32).fill(null);   /* pad index -> {chs, note} */
 const stepLit = new Array(16).fill(-1);  /* last color sent per step LED */
 const lit = new Array(32).fill(-1);      /* last color sent per pad */
-
-/* Transport state. Move's own Play / Record LED updates are suppressed while the module
-   runs (RGB sysex), so the state is tracked here and the two LEDs are driven from it.
-   null = not known yet: the LED is left to Move until a press or the host tells us. */
-const TRANSPORT_POLL_MS = 250;
-let playing = null;
-let recording = null;
-let overlayPlaying = null;       /* last transportPlaying value read from the host */
-let lastTransportPoll = 0;
-let lastTransportLed = 0;
-
-function readHostPlaying() {
-    if (typeof shadow_get_overlay_state !== 'function') return null;
-    const state = shadow_get_overlay_state();
-    return state && typeof state.transportPlaying === 'number' ? state.transportPlaying !== 0 : null;
-}
-
-function setPlaying(on) {
-    playing = on;
-    if (!on) recording = false;
-}
-
-/* Adopts the host's transport state on start and whenever it changes */
-function pollTransport() {
-    const now = Date.now();
-    if (now - lastTransportPoll < TRANSPORT_POLL_MS) return;
-    lastTransportPoll = now;
-    const hostPlaying = readHostPlaying();
-    if (hostPlaying === null || hostPlaying === overlayPlaying) return;
-    overlayPlaying = hostPlaying;
-    if (hostPlaying !== playing) setPlaying(hostPlaying);
-}
-
-function handleTransportButton(cc) {
-    if (cc === MovePlay) {
-        setPlaying(!playing);
-    } else {
-        recording = !recording;
-        /* Starting a recording from stop starts the transport too */
-        if (recording) playing = true;
-    }
-}
-
-/* Re-sent a few times per second: the cache can't see Move overwrite these */
-function updateTransportLeds(immediate) {
-    const now = Date.now();
-    if (!immediate && now - lastTransportLed < TRANSPORT_POLL_MS) return;
-    lastTransportLed = now;
-    if (playing !== null) setButtonLED(MovePlay, playing ? Green : Black, true);
-    if (recording !== null) setButtonLED(MoveRec, recording ? Red : Black, true);
-}
+const bankLit = [-1, -1];                /* last brightness sent per bank button (Left, Right) */
 
 /* Pad index -> semitone offset from the base note, or null if unused */
 function padOffset(padIndex) {
@@ -473,8 +434,7 @@ function selectTrack(track) {
     lastAutoChannel = track;
     forcedTrack = typeof move_midi_inject_to_move === 'function' ? track : 0;
     requestTrackSync();
-    if (autoMode) announceItem(IT_CHANNEL);
-    else announce(`Track ${track}`);
+    announce(autoMode ? `Track ${track}, channel ${track}` : `Track ${track}`);
 }
 
 function toggleChannel(index) {
@@ -527,9 +487,9 @@ function requestTrackSync() {
     trackSyncAt = 0;
 }
 
-/* Move only repaints its pads and track LEDs when something changes, and the module's
-   own LEDs replaced them. Switching to Session mode and pressing every track button (the
-   selected one last) makes Move redraw them in Note mode without changing the selected track */
+/* Move only repaints its pads and steps when something changes, and the module's own LEDs
+   replaced them (the pads are not cleared on exit). Switching to Session mode and pressing the
+   selected track's button makes Move redraw them in Note mode without changing the track */
 function beginExit(replay) {
     let at = Date.now();
     if (typeof move_midi_inject_to_move === 'function') {
@@ -539,23 +499,18 @@ function beginExit(replay) {
     exitAt = at + EXIT_SETTLE_MS;
 }
 
-/* Queues the Session / Note switch and the four track presses into steps; returns the time after */
+/* Queues the Session / Note switch and the press of the selected track's button into steps;
+   returns the time after */
 function queueRepaint(steps, at) {
-    const track = selectedMoveTrack();
-    const selected = track >= 0 ? track : lastAutoChannel - 1;
-    const order = [0, 1, 2, 3].filter(t => t !== selected).concat(selected);
     /* The Note/Session toggle (CC 50, labelled Menu in the constants) switches Move to
-       Session mode; the track buttons then bring it back to Note mode with a full repaint */
+       Session mode; the track button then brings it back to Note mode with a full repaint */
     steps.push({ at, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOn] },
                { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, MoveMenu, MidiCCOff] });
     at += SESSION_SETTLE_MS;
-    for (const t of order) {
-        const cc = MoveRow1 - t;
-        steps.push({ at, pkt: [0x0B, MidiCC, cc, MidiCCOn] },
-                   { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
-        at += EXIT_TRACK_STEP_MS;
-    }
-    return at;
+    const cc = MoveRow1 - (autoChannel() - 1);
+    steps.push({ at, pkt: [0x0B, MidiCC, cc, MidiCCOn] },
+               { at: at + TRACK_PRESS_MS, pkt: [0x0B, MidiCC, cc, MidiCCOff] });
+    return at + TRACK_PRESS_MS;
 }
 
 /* The button that made the module exit (Shift + step, or a CC) pressed on Move's behalf, now
@@ -1203,14 +1158,26 @@ function injectKnobTouch(knob, on) {
         : [0x08, MidiNoteOff, KNOB_TOUCH_FIRST + knob, 0]);
 }
 
-/* The rings under the knobs show the value Move last drew; they mean nothing to the module */
-function clearKnobLeds() {
-    for (let k = 0; k < KNOB_COUNT; k++) setButtonLED(KNOB_CC_FIRST + k, Black, true);
+/* LEDs Move may have left lit that mean nothing to the module: the rings under the knobs (Move
+   redraws them when a track or mode changes) and, on start, the step icons. They are cleared a few
+   times, as Move may still repaint right after the hand-back or the first track press; the writes
+   go out from updateLeds, within its per-frame budget */
+let staleIcons = false;          /* the step icons are cleared too */
+let staleLeds = [];              /* button CCs still to clear */
+let staleCursor = 0;
+
+function startStaleClear(icons) {
+    staleIcons = icons;
+    knobLedClearsLeft = KNOB_LED_CLEARS;
+    knobLedClearAt = 0;
 }
 
 function pollKnobLeds() {
     if (!knobLedClearsLeft || Date.now() < knobLedClearAt) return;
-    clearKnobLeds();
+    staleLeds = [];
+    for (let k = 0; k < KNOB_COUNT; k++) staleLeds.push(KNOB_CC_FIRST + k);
+    if (staleIcons) for (let i = 0; i < 16; i++) staleLeds.push(FIRST_STEP + i);
+    staleCursor = 0;
     knobLedClearsLeft--;
     knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
 }
@@ -1227,9 +1194,7 @@ function endNative() {
     if (typeof shadow_corun_state === 'function' && shadow_corun_state()) shadow_corun_end();
     closeKnobScreen();
     lastDraw = 0;
-    clearKnobLeds();
-    knobLedClearsLeft = KNOB_LED_CLEARS;
-    knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+    startStaleClear(false);
     nativeKnobs = false;
 }
 
@@ -1610,6 +1575,14 @@ function enterMoveMode() {
     announce('Move mode on. Hold Menu to come back, tap Menu for Session mode');
 }
 
+/* Move's own LEDs are about to take over the steps and the bank buttons: they are cleared first,
+   as Move only sends the LEDs whose state changes, so a lit one could stay lit */
+function blankMoveOwnedLeds() {
+    for (let i = 0; i < 16; i++) setLED(FIRST_STEP + i, Black, true);
+    setButtonLED(MoveLeft, BANK_LED_OFF, true);
+    setButtonLED(MoveRight, BANK_LED_OFF, true);
+}
+
 /* The screen is Move's from here on, so the notice above has had its time first */
 function startMoveCoRun() {
     const masks = moveModeMasks();
@@ -1618,10 +1591,11 @@ function startMoveCoRun() {
         leaveMoveMode();
         return;
     }
+    blankMoveOwnedLeds();
     shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, masks.cede, CORUN_F_OWN_BACK);
     shadow_corun_set_led_cede_mask(masks.ledCede);
-    /* Move's own track and step LEDs were replaced by the module's and are only repainted when
-       something changes: the Session / Note switch and the track presses make it redraw them */
+    /* Move's own step LEDs were replaced by the module's and are only repainted when
+       something changes: the Session / Note switch and the track press make it redraw them */
     queueRepaint(repaintSteps, Date.now());
 }
 
@@ -1635,8 +1609,7 @@ function finishRepaint() {
     while (repaintSteps.length) move_midi_inject_to_move(repaintSteps.shift().pkt);
 }
 
-/* Back to the module's own screen and LEDs; Move may have lit the rings under the knobs and
-   changed the transport meanwhile */
+/* Back to the module's own screen and LEDs; Move may have lit the rings under the knobs meanwhile */
 function leaveMoveMode(quiet) {
     if (!moveMode) return;
     const coRun = moveModeStartAt === 0;
@@ -1648,14 +1621,11 @@ function leaveMoveMode(quiet) {
     if (coRun && (typeof shadow_corun_state !== 'function' || shadow_corun_state())) shadow_corun_end();
     closeKnobScreen();
     lastDraw = 0;
-    clearKnobLeds();
-    knobLedClearsLeft = KNOB_LED_CLEARS;
-    knobLedClearAt = Date.now() + KNOB_LED_CLEAR_MS;
+    startStaleClear(false);
     invalidateLedCache();
     lit.fill(-1);
     stepLit.fill(-1);
-    lastTransportLed = 0;
-    recording = null;
+    bankLit.fill(-1);
     if (!quiet) announce('Move mode off');
 }
 
@@ -1718,10 +1688,10 @@ function handleMoveModeInput(data, type) {
 
 /* Back, and the buttons that must not reach Move's own screens while its pads are the module's:
    the module ends, and replay (see queueReplay) is pressed on Move's behalf after the exit steps.
-   On exit Schwung normally replays the LED state from before the module started, which brings
-   back a stale Play / Record LED. A native repaint request skips that replay, so the hardware
-   keeps the state shutdown() wrote. The exit is delayed so the LED writes reach the hardware
-   first (pending writes are dropped on exit) */
+   On exit Schwung normally replays the LED state from before the module started. A native repaint
+   request skips that replay, so the pads, which are not cleared, keep what the module painted
+   until Move's repaint (queueRepaint) replaces it. The exit is delayed so the LED writes reach the
+   hardware first (pending writes are dropped on exit) */
 function exitModule(replay) {
     exiting = true;
     shutdown();
@@ -1823,12 +1793,6 @@ function handleCC(cc, value) {
     }
 
     if (value === 0) return;
-
-    if (cc === MovePlay || cc === MoveRec) {
-        handleTransportButton(cc);
-        updateTransportLeds(true);
-        return;
-    }
 
     if (cc === MoveBack) {   /* a screen that just ended (by itself or by this hand-over) must not count as an exit */
         pollNative();
@@ -1934,17 +1898,52 @@ function stepColor(active, i, now) {
     return on ? White : Black;
 }
 
-/* The track selected on Move is green; it is also the one the forwarded buttons act on */
-function trackColor(selected, cc) {
-    return selected === MoveRow1 - cc + 1 ? Green : DarkGrey3;
+function bankLedColor(bank) {
+    return knobBank === bank ? BANK_LED_ON : BANK_LED_OFF;
 }
 
+function paintStep(i, active, now) {
+    const color = stepColor(active, i, now);
+    setLED(FIRST_STEP + i, color, true);
+    stepLit[i] = color;
+}
+
+function paintBank(bank) {
+    const color = bankLedColor(bank);
+    setButtonLED(MoveLeft + bank, color, true);
+    bankLit[bank] = color;
+}
+
+/* One LED frame. Without Schwung's LED queue (skip_led_clear) every write goes straight into the
+   ~64 packet MIDI buffer, so a frame is kept to LEDS_PER_FRAME changes plus the refresh writes.
+   The track buttons, Play / Record and the rest are Move's: the module never writes them */
 function updateLeds() {
     const now = Date.now();
     if (now - lastLedFrame < LED_INTERVAL_MS) return;
     lastLedFrame = now;
 
     let budget = LEDS_PER_FRAME;
+    const active = activeMask();
+    /* The steps and the bank buttons are Move's in Move mode */
+    if (!moveMode) {
+        for (let b = 0; b < KNOB_BANKS && budget > 0; b++) {
+            if (bankLit[b] !== bankLedColor(b)) {
+                paintBank(b);
+                budget--;
+            }
+        }
+        for (let i = 0; i < 16 && budget > 0; i++) {
+            if (stepLit[i] !== stepColor(active, i, now)) {
+                paintStep(i, active, now);
+                budget--;
+            }
+        }
+        while (staleCursor < staleLeds.length && budget > 0) {
+            setButtonLED(staleLeds[staleCursor++], Black, true);
+            budget--;
+        }
+    }
+
     for (let i = 0; i < 32 && budget > 0; i++) {
         const color = padColor(i);
         if (lit[i] !== color) {
@@ -1963,31 +1962,15 @@ function updateLeds() {
         refreshCursor = (refreshCursor + 1) % 32;
     }
 
-    /* Everything else is Move's in Move mode */
     if (moveMode) return;
 
-    const active = activeMask();
-    for (let i = 0; i < 16; i++) {
-        const color = stepColor(active, i, now);
-        if (stepLit[i] !== color) {
-            setLED(FIRST_STEP + i, color, true);
-            stepLit[i] = color;
-        }
+    /* Step and bank LEDs are re-sent too: Move paints its own steps (the playhead, the sequence)
+       and the cache can't see that */
+    for (let n = 0; n < AUX_REFRESH_PER_FRAME; n++) {
+        if (auxCursor < 16) paintStep(auxCursor, active, now);
+        else paintBank(auxCursor - 16);
+        auxCursor = (auxCursor + 1) % AUX_LED_COUNT;
     }
-
-    const selected = autoChannel();
-    for (let cc = MoveRow4; cc <= MoveRow1; cc++) setButtonLED(cc, trackColor(selected, cc));
-
-    /* Step and track button LEDs are re-sent too: the cache can't see Move overwrite them */
-    if (auxCursor < 16) {
-        const color = stepColor(active, auxCursor, now);
-        setLED(FIRST_STEP + auxCursor, color, true);
-        stepLit[auxCursor] = color;
-    } else {
-        const cc = MoveRow4 + auxCursor - 16;
-        setButtonLED(cc, trackColor(selected, cc), true);
-    }
-    auxCursor = (auxCursor + 1) % AUX_LED_COUNT;
 }
 
 /* Widths of the fixed strings, measured on first use (text_width is only available at runtime) */
@@ -2014,9 +1997,9 @@ function labelWidth(label) {
     return w;
 }
 
-/* Bottom row of the main screen: the active knob bank */
+/* Bottom row of the main screen: the track selected on Move */
 function drawBottomInfo() {
-    print(2, 50, `CC bank: ${KNOB_BANK_SPOKEN[knobBank]}`, 1);
+    print(2, 50, `Track: ${autoChannel()}`, 1);
 }
 
 /* "Label: value" row of the knob screen; same highlighting as drawItem */
@@ -2144,16 +2127,8 @@ function drawUI() {
     drawBottomInfo();
 }
 
-/* Stops Move's firmware from repainting the pads with its own in-key/chromatic colors */
-function suppressMoveLeds(on) {
-    if (typeof shadow_set_overtake_suppress_sysex === 'function') {
-        shadow_set_overtake_suppress_sysex(on ? 1 : 0);
-    }
-}
-
 globalThis.init = function () {
     shutDown = false;
-    suppressMoveLeds(true);
     moveInfoAt = 0;
     moveInfoCache = null;
     lastDraw = 0;
@@ -2163,11 +2138,6 @@ globalThis.init = function () {
     forcedTrack = 0;
     trackReleaseCC = -1;
     trackIgnoreUntil = 0;
-    overlayPlaying = readHostPlaying();
-    playing = overlayPlaying;
-    recording = null;
-    lastTransportPoll = 0;
-    lastTransportLed = 0;
     noticeUntil = 0;
     forwardedHeld.clear();
     shiftInjected = false;
@@ -2177,6 +2147,9 @@ globalThis.init = function () {
     channelSent = 0;
     channelSentMask = 0;
     stepLit.fill(-1);
+    bankLit.fill(-1);
+    staleLeds = [];
+    staleCursor = 0;
     exiting = false;
     exitAt = 0;
     exitSteps = [];
@@ -2202,23 +2175,22 @@ globalThis.init = function () {
     moveStepsDown.clear();
     backIgnoreUntil = 0;
     overlayShown = false;
-    knobLedClearsLeft = 0;
+    startStaleClear(true);
     closeKnobScreen();
     knobSel = KR_VALUE;
     knobBank = 0;
     loadSettings();
     autoChannel();
     enterNoteMode();
-    announce(`Piano Keys. ${ITEM_NAMES[IT_CHANNEL]}: ${channelSpeech()}. From ${noteName(fromNote)}. ` +
-        `Output: ${OUT_SPOKEN[output]}`);
+    announce(`Piano Keys. Track ${autoChannel()}. ${ITEM_NAMES[IT_CHANNEL]}: ${channelSpeech()}. ` +
+        `From ${noteName(fromNote)}. Output: ${OUT_SPOKEN[output]}`);
 };
 
 globalThis.onResume = function () {
-    suppressMoveLeds(true);
     invalidateLedCache();
     lit.fill(-1);
     stepLit.fill(-1);
-    lastTransportLed = 0;
+    bankLit.fill(-1);
 };
 
 /* Runs from the Back handler and again from onUnload: the second run must not
@@ -2233,16 +2205,20 @@ function shutdown() {
     releaseForwarded();
     closeTextEntry();
     releaseAll();
-    for (let i = 0; i < 32; i++) setLED(FIRST_PAD + i, Black, true);
-    for (let i = 0; i < 16; i++) setLED(FIRST_STEP + i, Black, true);
+    blankMoveOwnedLeds();
+    if (!exiting) {
+        /* Schwung ends the module itself (no Move repaint follows): the pads are cleared and
+           Schwung puts Move's own LEDs back, as it does for modules without skip_led_clear */
+        for (let i = 0; i < 32; i++) setLED(FIRST_PAD + i, Black, true);
+        if (typeof shadow_set_skip_led_clear === 'function') shadow_set_skip_led_clear(0);
+    }
     lit.fill(-1);
     stepLit.fill(-1);
+    bankLit.fill(-1);
     if (trackReleaseCC >= 0) {
         if (typeof move_midi_inject_to_move === 'function') injectTrackButton(trackReleaseCC, 0);
         trackReleaseCC = -1;
     }
-    updateTransportLeds(true);
-    suppressMoveLeds(false);
     if (saveAt || knobValuesDirty) saveSettings();
 }
 
@@ -2257,7 +2233,6 @@ globalThis.tick = function () {
         }
         if (exitAt && !exitSteps.length && now >= exitAt) {
             exitAt = 0;
-            updateTransportLeds(true);
             if (typeof host_exit_module === 'function') host_exit_module();
         }
         return;
@@ -2266,9 +2241,7 @@ globalThis.tick = function () {
     flushPressure();
     if (!moveMode) syncMoveTrack();
     pollStepHold();
-    pollTransport();
     tickTextEntry();
-    if (!moveMode) updateTransportLeds();
     updateLeds();
     pollNative();
     pollMoveMode();
