@@ -18,7 +18,10 @@
  * LEDs: module.json has skip_led_clear, so Schwung leaves Move's LEDs alone on start (and starts the
  * module at once); the module itself clears only the knob rings and the step icons and paints the
  * pads, the steps and the knob bank buttons. The track buttons, Play / Record and everything else
- * stay Move's (Move's LED sysex is not suppressed). On exit the pads are not cleared: Move is put
+ * stay Move's. To keep Move's repaints (the playhead, played notes) from flickering over the module's
+ * pads, steps and Left / Right buttons, the module runs in a Schwung co-run for its whole life that
+ * strips Move's LED writes (CC / note and RGB sysex) for just those groups (see beginBaseCoRun). On exit the module first turns off every LED it
+ * manages (pads, steps, bank buttons), as Move only sends the LEDs that change; then Move is put
  * into Session mode and back into Note mode on the selected track (Menu, then the track button, on
  * Move's behalf), which makes it repaint its pads and steps.
  *
@@ -526,7 +529,7 @@ function queueButtonPress(steps, cc, at) {
 }
 
 /* Move only repaints its pads and steps when something changes, and the module's own LEDs
-   replaced them (the pads are not cleared on exit). Switching to Session mode and pressing the
+   replaced them (they are turned off on exit first, so that every one counts as changed). Switching to Session mode and pressing the
    selected track's button makes Move redraw them in Note mode without changing the track */
 function beginExit(replay) {
     let at = Date.now();
@@ -1172,6 +1175,17 @@ function canGoNative() {
 /* Starts the hand-over, or widens a running one when the knobs are wanted too */
 function beginHandOver(withKnobs) {
     const groups = CORUN_GRP_OLED | (withKnobs ? CORUN_GRP_KNOBS : 0);
+    if (baseCoRun) {
+        if (!coRunActive()) beginBaseCoRun();
+        if (nativeActive && (!withKnobs || nativeKnobs)) return;
+        setCoRunSplit(baseMasks.cede | groups, baseMasks.ledCede, true);
+        if (!nativeActive) {
+            nativeActive = true;
+            closeKnobScreen();
+        }
+        nativeKnobs = withKnobs;
+        return;
+    }
     if (nativeActive) {
         if (!withKnobs || nativeKnobs) return;
         if (typeof shadow_corun_set_cede_mask === 'function') {
@@ -1232,7 +1246,7 @@ function endNative() {
         injectKnobTouch(k, false);
     }
     releaseForwarded();
-    if (typeof shadow_corun_state === 'function' && shadow_corun_state()) shadow_corun_end();
+    coRunToBase();
     returnToModuleScreen();
     nativeKnobs = false;
 }
@@ -1553,6 +1567,73 @@ function groupMask(names) {
     return mask;
 }
 
+/* The module runs in a co-run with Move for its whole life, only to own the LEDs it paints:
+   Move's own LED writes (CC / note and RGB sysex) for the pads, the steps and the Left / Right
+   buttons are stripped, so its repaints (the playhead, played notes) cannot flicker over them,
+   while every other LED stays Move's. Input and the screen stay the module's, except Play / Record
+   (button_passthrough) that go to Move. The hand-overs and the Move mode only change the split */
+const BASE_CEDE_GROUPS = ['CORUN_GRP_PLAY', 'CORUN_GRP_REC'];
+const BASE_LED_OWN_GROUPS = ['CORUN_GRP_PADS', 'CORUN_GRP_STEPS', 'CORUN_GRP_NAV_LEFT', 'CORUN_GRP_NAV_RIGHT'];
+const BASE_CHECK_MS = 500;
+let baseCoRun = false;
+let baseMasks = null;            /* { all, cede, ledCede } */
+let baseCheckAt = 0;
+
+/* Null on a Schwung without what the LED split needs: the LEDs are then not protected */
+function computeBaseMasks() {
+    const needed = ['shadow_corun_begin_cede', 'shadow_corun_end', 'shadow_corun_state',
+        'shadow_corun_set_led_cede_mask', 'shadow_corun_overlay'];
+    if (needed.some(name => typeof globalThis[name] !== 'function') ||
+        typeof CORUN_TARGET_MOVE_NATIVE !== 'number' || typeof CORUN_F_OWN_BACK !== 'number') return null;
+    const all = groupMask(CORUN_ALL_GROUPS);
+    const cede = groupMask(BASE_CEDE_GROUPS);
+    const own = groupMask(BASE_LED_OWN_GROUPS);
+    if (all === null || cede === null || own === null) return null;
+    return { all, cede, ledCede: all & ~own };
+}
+
+function coRunActive() {
+    return typeof shadow_corun_state === 'function' && !!shadow_corun_state();
+}
+
+function beginBaseCoRun() {
+    baseMasks = computeBaseMasks();
+    baseCoRun = baseMasks !== null;
+    if (!baseCoRun) return;
+    shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, baseMasks.cede, CORUN_F_OWN_BACK);
+    setCoRunSplit(baseMasks.cede, baseMasks.ledCede, false);
+}
+
+/* Changes the split of the running co-run. Starting it gives the screen to Move, so the overlay
+   call is also what keeps it, or hands it over, without ending the co-run (and its LED ownership) */
+function setCoRunSplit(cede, ledCede, screenToMove) {
+    shadow_corun_set_led_cede_mask(ledCede);
+    shadow_corun_overlay(screenToMove ? 0 : 1, baseMasks.all & ~cede);
+}
+
+function pollBaseCoRun() {
+    if (!baseCoRun || moveMode || nativeActive) return;
+    const now = Date.now();
+    if (now < baseCheckAt) return;
+    baseCheckAt = now + BASE_CHECK_MS;
+    if (!coRunActive()) beginBaseCoRun();
+}
+
+function endCoRun() {
+    if (typeof shadow_corun_end === 'function' && coRunActive()) shadow_corun_end();
+}
+
+/* The hand-over or the Move mode is over: back to the base split, or no co-run at all */
+function coRunToBase() {
+    if (!baseCoRun || shutDown) {
+        endCoRun();
+    } else if (coRunActive()) {
+        setCoRunSplit(baseMasks.cede, baseMasks.ledCede, false);
+    } else {
+        beginBaseCoRun();
+    }
+}
+
 /* The co-run masks, or null when this Schwung (or the Out setting) cannot do Move mode */
 function moveModeMasks() {
     if (!canHandOver() || typeof shadow_corun_set_led_cede_mask !== 'function' ||
@@ -1625,8 +1706,12 @@ function startMoveCoRun() {
         return;
     }
     blankMoveOwnedLeds();
-    shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, masks.cede, CORUN_F_OWN_BACK);
-    shadow_corun_set_led_cede_mask(masks.ledCede);
+    if (baseCoRun && coRunActive()) {
+        setCoRunSplit(masks.cede, masks.ledCede, true);
+    } else {
+        shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, autoChannel() - 1, masks.cede, CORUN_F_OWN_BACK);
+        shadow_corun_set_led_cede_mask(masks.ledCede);
+    }
     /* Move's own step LEDs were replaced by the module's and are only repainted when
        something changes: the Session / Note switch and the track press make it redraw them */
     queueRepaint(repaintSteps, Date.now());
@@ -1651,7 +1736,7 @@ function leaveMoveMode(quiet) {
     finishRepaint();
     releaseMoveForwarded();
     releaseAll();
-    if (coRun && (typeof shadow_corun_state !== 'function' || shadow_corun_state())) shadow_corun_end();
+    if (coRun) coRunToBase();
     returnToModuleScreen();
     invalidateLedCache();
     forgetLeds();
@@ -1712,8 +1797,8 @@ function handleMoveModeInput(data, type) {
 /* Back, and the buttons that must not reach Move's own screens while its pads are the module's:
    the module ends, and replay (see queueReplay) is pressed on Move's behalf after the exit steps.
    On exit Schwung normally replays the LED state from before the module started. A native repaint
-   request skips that replay, so the pads, which are not cleared, keep what the module painted
-   until Move's repaint (queueRepaint) replaces it. The exit is delayed so the LED writes reach the
+   request skips that replay, so the module's LEDs are turned off first (see shutdown) and Move's
+   repaint (queueRepaint) then sends its colors for them. The exit is delayed so the LED writes reach the
    hardware first (pending writes are dropped on exit) */
 function exitModule(replay) {
     exiting = true;
@@ -1820,6 +1905,11 @@ function handleCC(cc, value) {
     if (cc === MoveBack) {   /* a screen that just ended (by itself or by this hand-over) must not count as an exit */
         pollNative();
         pollOverlay();
+    }
+    if (cc === MoveBack && baseCoRun && nativeActive) {   /* the hand-over ends; Back is not an exit */
+        endNative();
+        pollOverlay();
+        return;
     }
     if (cc === MoveBack && cancelResetPreset()) return;
 
@@ -2194,6 +2284,7 @@ globalThis.init = function () {
     moveStepsDown.clear();
     backIgnoreUntil = 0;
     overlayShown = false;
+    beginBaseCoRun();
     startStaleClear(true);
     closeKnobScreen();
     knobSel = KR_VALUE;
@@ -2206,6 +2297,7 @@ globalThis.init = function () {
 };
 
 globalThis.onResume = function () {
+    if (baseCoRun && !coRunActive()) beginBaseCoRun();
     invalidateLedCache();
     forgetLeds();
 };
@@ -2222,11 +2314,16 @@ function shutdown() {
     releaseForwarded();
     closeTextEntry();
     releaseAll();
+    /* Every LED the module manages goes dark: Move only sends the LEDs whose state changes, so
+       its repaint would leave a pad, step or bank button that it believes is already lit */
     blankMoveOwnedLeds();
+    for (let i = 0; i < PAD_COUNT; i++) setLED(FIRST_PAD + i, Black, true);
+    /* Move's repaint after this must reach the LEDs, so the co-run's LED ownership ends now */
+    endCoRun();
+    baseCoRun = false;
     if (!exiting) {
-        /* Schwung ends the module itself (no Move repaint follows): the pads are cleared and
-           Schwung puts Move's own LEDs back, as it does for modules without skip_led_clear */
-        for (let i = 0; i < PAD_COUNT; i++) setLED(FIRST_PAD + i, Black, true);
+        /* Schwung ends the module itself (no Move repaint follows): Schwung puts Move's own
+           LEDs back, as it does for modules without skip_led_clear */
         if (typeof shadow_set_skip_led_clear === 'function') shadow_set_skip_led_clear(0);
     }
     forgetLeds();
@@ -2261,6 +2358,7 @@ globalThis.tick = function () {
     pollNative();
     pollMoveMode();
     pollRepaint();
+    pollBaseCoRun();
     pollMenuHold();
     pollOverlay();
     pollKnobLeds();
