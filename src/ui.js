@@ -21,10 +21,11 @@
  * pads, the steps and the knob bank buttons. The track buttons, Play / Record and everything else
  * stay Move's. To keep Move's repaints (the playhead, played notes) from flickering over the module's
  * pads, steps and Left / Right buttons, the module runs in a Schwung co-run for its whole life that
- * strips Move's LED writes (CC / note and RGB sysex) for just those groups (see beginBaseCoRun). On exit the module first turns off every LED it
- * manages (pads, steps, bank buttons), as Move only sends the LEDs that change; then Move is put
- * into Session mode and back into Note mode on the selected track (Menu, then the track button, on
- * Move's behalf), which makes it repaint its pads and steps.
+ * strips Move's LED writes (CC / note and RGB sysex) for just those groups (see beginBaseCoRun). On exit the module puts
+ * the pads back to the colors Move last sent (Schwung's pad snapshot) and turns off the steps and
+ * the bank buttons, as Move only sends the LEDs that change; then Move is put into Session mode
+ * and back into Note mode on the selected track (Menu, then the track button, on Move's behalf),
+ * which makes it repaint its steps.
  *
  * Controls:
  *   Track buttons 1-4   select that Move track (Move lights them itself; the bottom row of the
@@ -1715,6 +1716,18 @@ function blankMoveOwnedLeds() {
     setButtonLED(MoveRight, BANK_LED_OFF, true);
 }
 
+/* Puts back the pad colors Move itself last sent. Schwung keeps them (shadow_get_pad_led_snapshot)
+   even while the co-run strips Move's writes, so the pads are right at once and do not depend on
+   Move redrawing them. Without the snapshot (older Schwung) the pads go dark and Move's repaint
+   has to bring them back */
+function restoreMovePads() {
+    const snapshot = typeof shadow_get_pad_led_snapshot === 'function' ? shadow_get_pad_led_snapshot() : null;
+    for (let i = 0; i < PAD_COUNT; i++) {
+        const color = snapshot ? snapshot[FIRST_PAD + i] | 0 : Black;
+        setLED(FIRST_PAD + i, color, true);
+    }
+}
+
 /* The screen is Move's from here on, so the notice above has had its time first */
 function startMoveCoRun() {
     const masks = moveModeMasks();
@@ -1815,8 +1828,9 @@ function handleMoveModeInput(data, type) {
 /* Back, and the buttons that must not reach Move's own screens while its pads are the module's:
    the module ends, and replay (see queueReplay) is pressed on Move's behalf after the exit steps.
    On exit Schwung normally replays the LED state from before the module started. A native repaint
-   request skips that replay, so the module's LEDs are turned off first (see shutdown) and Move's
-   repaint (queueRepaint) then sends its colors for them. The exit is delayed so the LED writes reach the
+   request skips that replay, so the pads get Move's own colors back and the steps and bank
+   buttons are turned off first (see shutdown), and Move's repaint (queueRepaint) then sends its
+   colors for the steps. The exit is delayed so the LED writes reach the
    hardware first (pending writes are dropped on exit) */
 function exitModule(replay) {
     exiting = true;
@@ -2331,10 +2345,10 @@ function shutdown() {
     releaseForwarded();
     closeTextEntry();
     releaseAll();
-    /* Every LED the module manages goes dark: Move only sends the LEDs whose state changes, so
-       its repaint would leave a pad, step or bank button that it believes is already lit */
+    /* The steps and bank buttons go dark: Move only sends the LEDs whose state changes, so its
+       repaint would leave a step or bank button that it believes is already lit */
     blankMoveOwnedLeds();
-    for (let i = 0; i < PAD_COUNT; i++) setLED(FIRST_PAD + i, Black, true);
+    restoreMovePads();
     /* Move's repaint after this must reach the LEDs, so the co-run's LED ownership ends now */
     endCoRun();
     baseCoRun = false;
